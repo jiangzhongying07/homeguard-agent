@@ -109,11 +109,11 @@ taskkill /F /IM WinHealthSvc.exe; schtasks /Delete /TN WinHealthSvc_AutoStart /F
      /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app
      ```
    - **辅助功能**（远程控制鼠标/键盘）：系统设置 → 隐私与安全性 → 辅助功能 → 列表里若已有 **Python** 直接把开关打开（输开机密码）；没有就同样用 **+** 和上面的路径添加，再打开开关。
-   - **麦克风（可选，只有选「麦克风（环境声音）」当声音来源时才需要）**：系统设置 → 隐私与安全性 → 麦克风 → 打开 **Python** 的开关（没有就点 + 添加同一个 `Python.app`）。监听「电脑正在播放的声音（扬声器回环）」用的是「录屏与系统录音」权限（ScreenCaptureKit 系统声音采集），**不用**额外授权麦克风。
+   - **麦克风（可选，只有选「麦克风（环境声音）」当声音来源时才需要）**：首次使用时 Mac 会弹窗 **“HGMacAudio” 想访问麦克风 → 点「允许」**；之后可在 系统设置 → 隐私与安全性 → 麦克风 里切换 **HGMacAudio（HomeGuard 音频）** 的开关（Python 不在麦克风列表里是正常的——Apple 的 Python.app 无麦克风用途说明，系统不会给它弹窗；麦克风由受控端自动生成的带用途说明的小助手 `HGMacAudio.app` 采集）。监听「电脑正在播放的声音（扬声器回环）」用「录屏与系统录音」权限（ScreenCaptureKit），**不用**麦克风授权。
    - **完全磁盘访问权限（可选，文件页要进入/下载 桌面、文稿、下载 文件夹时必须）**：系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 点 +（输开机密码）→ 用 `⌘⇧G` 添加同一个 `Python.app` → 打开开关 → 重启受控端。没开时这三个目录会报「没有权限读取」。
    - **输入监控 / 键盘记录（可选，用键盘记录时）**：系统设置 → 隐私与安全性 → 输入监控（以及辅助功能）里打开 Python → 重启受控端。键盘记录用 CGEventTap 记录英文/数字/符号与 `<回车>/<退格>/<Tab>/<方向键>` 标记，中文输入法汉字不记录。
    - 重启受控端：终端执行 `launchctl kickstart -k gui/$(id -u)/com.homeguard.agent`，或再双击一次 app。
-   - 声音采集由内嵌的 Swift 音频库在 Python 进程内完成（ScreenCaptureKit 取系统声音 / AVAudioEngine 取麦克风），**首次使用会自动用 swiftc 编译几秒**（命令行开发者工具自带，不必另装）。
+   - 声音采集：系统声音由内嵌 Swift 库在 Python 进程内用 ScreenCaptureKit 采集；麦克风由 `HGMacAudio.app`（AVAudioEngine）采集。两者**首次使用都会自动 swiftc 编译几秒**（命令行开发者工具自带，不必另装）。
 4. 自动安装 LaunchAgent 开机自启：`~/Library/LaunchAgents/com.homeguard.agent.plist`
    （新版以 `Python.app/Contents/MacOS/Python` 启动器运行，macOS 才会把权限记在「Python」名下）。
 
@@ -141,7 +141,7 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 |---|---|
 | 实时屏幕 / 单次截图 | 系统自带 `screencapture` + `sips` 按面板「画质」档位与宽度压缩（默认 1024 宽，降低延迟），需「屏幕录制」权限 |
 | **鼠标键盘操控** | 用 CoreGraphics `CGEvent` 直接发事件（不经过访达/System Events，不会弹「Python 想要控制访达」提示）：移动、左/右/中键单击、双击、按下-拖动-松开、滚轮、发送任意文字（含中文）、方向键/回车/Esc/Tab/功能键与组合键；面板上的 Ctrl+* 在 Mac 上按 ⌘ 处理；需「辅助功能」权限（授权一次即可） |
-| **声音监听 / 录音** | 「电脑正在播放的声音（扬声器回环）」：用 ScreenCaptureKit 在受控端 Python 进程内采集系统声音（与看屏幕共用「录屏与系统录音」权限，无需麦克风授权）；「麦克风（环境声音）」：AVAudioEngine 采集默认麦克风，需在「麦克风」里授权 Python。支持「录音并监听」（返回 16 kHz 单声道 WAV）和「开始实时监听」（500 ms 一块流式推送，带声波图/音量条/边听边录）。首次使用会自动 swiftc 编译内嵌的 Swift 音频库，约几秒 |
+| **声音监听 / 录音** | 「电脑正在播放的声音（扬声器回环）」：用 ScreenCaptureKit 在受控端 Python 进程内采集系统声音（与看屏幕共用「录屏与系统录音」权限，无需麦克风授权）；「麦克风（环境声音）」：由带 NSMicrophoneUsageDescription 的 `HGMacAudio.app` 用 AVAudioEngine 采集默认麦克风，首次弹窗「HGMacAudio 想访问麦克风」点允许（在 麦克风 列表里是 HGMacAudio/HomeGuard 音频，不是 Python）。支持「录音并监听」（返回 16 kHz 单声道 WAV）和「开始实时监听」（500 ms 一块流式推送，带声波图/音量条/边听边录）。首次使用会自动 swiftc 编译内嵌的 Swift 音频库，约几秒 |
 | 终端 | zsh 命令（`/bin/zsh -lc`），超时自动终止 |
 | 文件 | 浏览（含隐藏文件）、上传、下载、重命名、删除、新建文件夹；**文件夹可「打包下载」**（系统 `ditto` 打成 zip，保留目录结构与隐藏文件）；下载走 `Content-Disposition` + `download` 属性，不会让面板跳走 |
 | 进程 | 列表、结束进程 |
