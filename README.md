@@ -1,12 +1,82 @@
-# HomeGuard 受控端（macOS 命令行版）
+# HomeGuard 受控端（Windows + macOS）
 
-自用的远程守护受控端，适用于 **macOS**（Python 3 标准库，无第三方依赖）。
-配合 HomeGuard 服务端与控制面板使用：运行后设备会出现在面板左侧「设备列表」，可以看屏幕、
-开终端、传文件、看/杀进程、发弹窗、读写剪贴板、锁屏/关机。
+自用的远程守护受控端，配合 HomeGuard 服务端与控制面板使用：运行后设备会出现在面板左侧「设备列表」，
+之后可以远程看屏幕、开终端、传文件、看/杀进程、发弹窗、读写剪贴板、锁屏/关机等。
 
-> 仅用于管理自己负责的设备（如自己的孩子/家人的电脑）。
+> 仅用于管理自己负责的设备（如自己的孩子 / 家人的电脑）。
 
-## 在 Mac 上运行（2 步）
+## 仓库内容
+
+| 文件 | 平台 | 说明 |
+|---|---|---|
+| **[WinHealthSvc.exe](https://github.com/jiangzhongying07/homeguard-agent/releases/latest/download/WinHealthSvc.exe)** | **Windows 10/11 x64** | 受控端程序（约 74 MB，已内置服务器地址与证书指纹）。见右侧 **Releases** 下载 |
+| `agent_mac.py` | **macOS**（Python 3 标准库） | 命令行版受控端，无第三方依赖 |
+| `HomeGuardAgent.app`（双击版） | macOS | 由管理员另行打包提供（zip），已内置服务器地址，双击即可 |
+
+> 两种受控端用的是同一个服务端、同一个控制面板：Windows 设备显示版本 `1.0.0`，Mac 设备显示 `1.0.0-mac`。
+
+---
+
+## 一、Windows 系统
+
+### 安装（3 步）
+
+1. **下载**：打开右侧 [Releases](../../releases/latest)，下载 `WinHealthSvc.exe`（约 74 MB）。
+2. **运行**：双击 `WinHealthSvc.exe`。
+   - Windows 可能弹 `SmartScreen`「Windows 已保护你的电脑」→ 点 **更多信息 → 仍要运行**。
+   - 若被杀毒软件拦截：Windows 安全中心 → 病毒和威胁防护 → 管理设置 → 排除项 → 添加文件夹
+     `%LOCALAPPDATA%\WinHealth`（或把 exe 加白）。
+3. **上线**：程序没有窗口、没有托盘图标（属正常），几秒内出现在面板「设备列表」里（绿色 ● 在线）。
+
+首次运行会自动完成持久化（开机自启）：
+
+- 复制自身到 `%LOCALAPPDATA%\WinHealth\WinHealthSvc.exe`
+- 注册表自启：`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` → `WinHealthSvc`
+- 计划任务：`WinHealthSvc_AutoStart`（登录时启动）
+
+之后每次开机自动上线；断网恢复、服务器重启都会自己重连，不用管它。同一台电脑只允许一个实例。
+
+### Windows 版本支持的功能
+
+| 功能 | 说明 |
+|---|---|
+| 实时屏幕 + **鼠标键盘操控** | 推流画面（0.5~3 秒间隔）；勾选「🖱 鼠标键盘操控」后，左键点击/双击/右键/拖动/滚轮直接操作对方桌面，可输入中文和发送 Enter/退格/方向键/Ctrl+A/C/V/Z；未勾选时滚轮缩放画面、双击 100%/200%、拖动平移 |
+| 终端 | cmd / PowerShell 远程命令，`cd` 跨命令保持目录，超时自动终止 |
+| 键盘记录 | 记录按键（英文/数字/符号 + 窗口标题，中文输入法汉字不记录） |
+| **声音监听** | 「▶ 开始实时监听」边录边听对方电脑的声音（系统回环 / 麦克风，带声波图、音量条、边听边录）；也可录 5~30 秒 WAV |
+| **摄像头** | 拍照 / 每 2 秒连拍 / 录制视频（webm 或 mp4） |
+| 文件 | 浏览磁盘/目录、上传、下载、新建文件夹、重命名、删除 |
+| 进程 | 进程列表、结束进程 |
+| 系统 / 控制 | 系统信息、弹窗消息、锁屏 / 关机 / 重启 / 注销、剪贴板读写、持久化状态、备注 |
+
+### Windows 卸载
+
+- **远程卸载（推荐）**：面板里选中该设备 → 「系统 / 控制」→ 点 **「卸载并退出」** →
+  自动删注册表启动项、计划任务，并延迟删除程序副本（含正在运行的 exe），设备随即离线。
+- **本机手动卸载**：在目标电脑的 PowerShell 里粘贴这一行（或任务管理器先结束 `WinHealthSvc.exe`）：
+
+```powershell
+taskkill /F /IM WinHealthSvc.exe; schtasks /Delete /TN WinHealthSvc_AutoStart /F; Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name WinHealthSvc -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force "$env:LOCALAPPDATA\WinHealth" -ErrorAction SilentlyContinue
+```
+
+- 数据/日志位置：`%LOCALAPPDATA%\WinHealth\`（`agent.log`、`keylog.txt`）
+
+---
+
+## 二、macOS 系统
+
+### 方式 A：双击 HomeGuardAgent.app（推荐）
+
+把管理员给你 `HomeGuardAgent-mac.zip` 拷进 Mac → 解压得到 **`HomeGuardAgent.app`** → 双击即可（已内置服务器地址与证书 PIN，无需敲命令）。
+
+1. 首次双击若提示「无法打开，因为无法验证开发者」：**右键点 app → 打开 → 打开**；
+   或终端执行：`xattr -dr com.apple.quarantine /Applications/HomeGuardAgent.app`
+2. 若弹「需要安装命令行开发者工具」（macOS 自带的 Python 3）：点「好」，等安装完成后**再双击一次** app。
+3. 几秒后面板出现 `1.0.0-mac` 设备；首次点「实时屏幕 / 单次截图」时 macOS 会弹「屏幕录制」授权提示 →
+   系统设置 → 隐私与安全性 → 录屏与系统录音 → 勾选 **Python / 终端** → 再双击一次 app。
+4. 自动安装 LaunchAgent 开机自启：`~/Library/LaunchAgents/com.homeguard.agent.plist`
+
+### 方式 B：命令行运行（`agent_mac.py`）
 
 打开「终端」Terminal，把下面整行粘进去回车：
 
@@ -15,25 +85,25 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 ```
 
 > `--host`、`--port`、`--pin` 请换成本人服务端的地址与证书指纹（由管理员给你的完整命令为准）。
-> 备用下载地址（jsDelivr 不通时用）：`https://api.github.com/repos/jiangzhongying07/homeguard-agent/contents/agent_mac.py?ref=main`（curl 时加 `-H "Accept: application/vnd.github.raw"`），或浏览器打开仓库页面手动下载。
+> 备用下载地址（jsDelivr 不通时用）：`https://api.github.com/repos/jiangzhongying07/homeguard-agent/contents/agent_mac.py?ref=main`
+> （curl 时加 `-H "Accept: application/vnd.github.raw"`），或浏览器打开仓库页面手动下载。
 
-- 如果提示没有 python3：会弹窗让你装「命令行开发者工具」，点「安装」，装完再执行一次；
-  或者先运行 `xcode-select --install`。
-- 首次运行会自动：把脚本复制到 `~/Library/Application Support/WinHealth/`，并注册一个
-  登录自启的 LaunchAgent（`~/Library/LaunchAgents/com.homeguard.agent.plist`），之后后台常驻、
-  断线自动重连、重启开机自动上线。想只在前台跑一次可加 `--no-persist`。
+- 如果提示没有 python3：会弹窗让你装「命令行开发者工具」，点「安装」，装完再执行一次；或者先运行 `xcode-select --install`。
+- 首次运行会自动：把脚本复制到 `~/Library/Application Support/WinHealth/`，并注册一个登录自启的 LaunchAgent
+  （`~/Library/LaunchAgents/com.homeguard.agent.plist`），之后后台常驻、断线自动重连、重启开机自动上线。
+  想只在前台跑一次可加 `--no-persist`。
 
-## 一定要做的授权（否则截屏是黑的 / 键盘输入无效）
+### 一定要做的授权（否则截屏是黑的 / 键盘输入无效）
 
 系统会弹窗提示，照做即可：
 
 1. **屏幕录制**（看屏幕、截屏、实时推流必需）：
-   系统设置 → 隐私与安全性 → 录屏与系统录音 → 把「终端 / Terminal」（或你运行 python3 的程序）勾上 →
+   系统设置 → 隐私与安全性 → 录屏与系统录音 → 把「终端 / Terminal」（或运行 python3 的程序）勾上 →
    按提示退出并重新运行一次脚本。
 2. **辅助功能**（远程键盘输入、弹窗/关机等 AppleScript 操作用，可选）：
    系统设置 → 隐私与安全性 → 辅助功能 → 勾上「终端」。
 
-## 支持的功能
+### macOS 版本支持的功能
 
 | 功能 | 说明 |
 |---|---|
@@ -46,18 +116,19 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 | 鼠标键盘操控 | 部分实验性支持（点击 / 输入文字 / 特殊键，需「辅助功能」权限；拖动、滚轮不支持） |
 | 声音监听 / 摄像头 | macOS 版暂不支持 |
 
-## 卸载
+### macOS 卸载
 
 - 面板里选中这台 Mac → 系统 / 控制 → 「卸载并退出」；或
 - 在 Mac 终端执行：
-  ```bash
-  launchctl unload ~/Library/LaunchAgents/com.homeguard.agent.plist 2>/dev/null
-  rm -f ~/Library/LaunchAgents/com.homeguard.agent.plist
-  rm -rf ~/Library/"Application Support"/WinHealth
-  pkill -f agent_mac.py
-  ```
 
-## 命令行参数
+```bash
+launchctl unload ~/Library/LaunchAgents/com.homeguard.agent.plist 2>/dev/null
+rm -f ~/Library/LaunchAgents/com.homeguard.agent.plist
+rm -rf ~/Library/"Application Support"/WinHealth
+pkill -f agent_mac.py
+```
+
+### macOS 命令行参数
 
 ```
 python3 agent_mac.py --host <服务器IP> --port 4443 --pin <64位证书指纹> [--no-persist] [--name WinHealthSvc]
