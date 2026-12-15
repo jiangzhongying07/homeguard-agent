@@ -20,10 +20,16 @@
 | 文件 | 平台 | 说明 |
 |---|---|---|
 | **[WinHealthSvc.exe](https://github.com/jiangzhongying07/homeguard-agent/releases/latest/download/WinHealthSvc.exe)** | **Windows 10/11 x64** | 受控端程序（约 74 MB，已内置服务器地址与证书指纹）。见右侧 **Releases** 下载 |
-| `agent_mac.py` | **macOS**（Python 3 标准库） | 命令行版受控端，无第三方依赖 |
-| `HomeGuardAgent.app`（双击版） | macOS | 由管理员另行打包提供（zip），已内置服务器地址，双击即可 |
+| **[HomeGuardAgent-mac.zip](https://github.com/jiangzhongying07/homeguard-agent/releases/latest/download/HomeGuardAgent-mac.zip)** | **macOS** | 双击版受控端 `HomeGuardAgent.app`（已内置服务器地址与证书 PIN，解压双击即可） |
+| `agent_mac.py` | **macOS**（Python 3 标准库） | 命令行版受控端源码，无第三方依赖（不含服务器地址，运行需传 `--host/--pin`） |
 
 > 两种受控端用的是同一个服务端、同一个控制面板：Windows 设备显示版本 `1.0.0`，Mac 设备显示 `1.0.0-mac`。
+
+### 控制延迟提示
+
+- 桌面控制台 `HomeGuardConsole.exe` 默认直连服务器 8443 端口（自签证书已自动忽略），延迟明显低于经 Cloudflare 域名访问；**服务器地址只保存在使用者本机的控制台配置与安装说明里，不在公开仓库写明**。
+- 网页面板 / 下载镜像：见上面域名链接（走 Cloudflare 隧道，国内延迟会高一些，适合浏览器访问与下载）。
+- 实时屏幕的 Mac 推流默认压到 1024 宽 / JPEG 质量随「画质」档位变化，帧接口带 `seq` 去重（画面没变时返回 204，不重复传整帧）。
 
 ### 国内网络打不开 GitHub 怎么办
 
@@ -92,14 +98,20 @@ taskkill /F /IM WinHealthSvc.exe; schtasks /Delete /TN WinHealthSvc_AutoStart /F
 
 ### 方式 A：双击 HomeGuardAgent.app（推荐）
 
-把管理员给你 `HomeGuardAgent-mac.zip` 拷进 Mac → 解压得到 **`HomeGuardAgent.app`** → 双击即可（已内置服务器地址与证书 PIN，无需敲命令）。
+从 [Releases](https://github.com/jiangzhongying07/homeguard-agent/releases/latest) 下载 `HomeGuardAgent-mac.zip`（或从镜像 <https://sjk.20082020.xyz/dl/>）→ 拷进 Mac 解压得到 **`HomeGuardAgent.app`** → 双击即可（已内置服务器地址与证书 PIN，无需敲命令）。
 
 1. 首次双击若提示「无法打开，因为无法验证开发者」：**右键点 app → 打开 → 打开**；
    或终端执行：`xattr -dr com.apple.quarantine /Applications/HomeGuardAgent.app`
 2. 若弹「需要安装命令行开发者工具」（macOS 自带的 Python 3）：点「好」，等安装完成后**再双击一次** app。
-3. 几秒后面板出现 `1.0.0-mac` 设备；首次点「实时屏幕 / 单次截图」时 macOS 会弹「屏幕录制」授权提示 →
-   系统设置 → 隐私与安全性 → 录屏与系统录音 → 勾选 **Python / 终端** → 再双击一次 app。
+3. 几秒后面板出现 `1.0.0-mac` 设备。**必须手动给「Python」两个权限，否则看不到屏幕 / 操控无效**（这两个列表默认是空的，macOS 不会自己弹窗，各授权一次后永久生效、之后操控不会再弹任何提示）：
+   - **录屏与系统录音**（看屏幕/截图/推流）：系统设置 → 隐私与安全性 → 录屏与系统录音 → 点左下角 **+**（输 Mac 开机密码，点「修改设置」）→ 按 `⌘⇧G` 粘贴下面路径回车 → 选中 **Python**（小火箭图标）→ 点「打开」，确认开关为蓝色：
+     ```
+     /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app
+     ```
+   - **辅助功能**（远程控制鼠标/键盘）：系统设置 → 隐私与安全性 → 辅助功能 → 列表里若已有 **Python** 直接把开关打开（输开机密码）；没有就同样用 **+** 和上面的路径添加，再打开开关。
+   - 重启受控端：终端执行 `launchctl kickstart -k gui/$(id -u)/com.homeguard.agent`，或再双击一次 app。
 4. 自动安装 LaunchAgent 开机自启：`~/Library/LaunchAgents/com.homeguard.agent.plist`
+   （新版以 `Python.app/Contents/MacOS/Python` 启动器运行，macOS 才会把权限记在「Python」名下）。
 
 ### 方式 B：命令行运行（`agent_mac.py`）
 
@@ -115,31 +127,27 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 
 - 如果提示没有 python3：会弹窗让你装「命令行开发者工具」，点「安装」，装完再执行一次；或者先运行 `xcode-select --install`。
 - 首次运行会自动：把脚本复制到 `~/Library/Application Support/WinHealth/`，并注册一个登录自启的 LaunchAgent
-  （`~/Library/LaunchAgents/com.homeguard.agent.plist`），之后后台常驻、断线自动重连、重启开机自动上线。
+  （`~/Library/LaunchAgents/com.homeguard.agent.plist`，直接用 `Python.app` 启动器运行），之后后台常驻、断线自动重连、重启开机自动上线。
   想只在前台跑一次可加 `--no-persist`。
-
-### 一定要做的授权（否则截屏是黑的 / 键盘输入无效）
-
-系统会弹窗提示，照做即可：
-
-1. **屏幕录制**（看屏幕、截屏、实时推流必需）：
-   系统设置 → 隐私与安全性 → 录屏与系统录音 → 把「终端 / Terminal」（或运行 python3 的程序）勾上 →
-   按提示退出并重新运行一次脚本。
-2. **辅助功能**（远程键盘输入、弹窗/关机等 AppleScript 操作用，可选）：
-   系统设置 → 隐私与安全性 → 辅助功能 → 勾上「终端」。
+- 首次截屏若返回 `could not create image from display` 或操控报没有「辅助功能」权限，照上面方式 A 第 3 步把 `Python.app` 加进「录屏与系统录音」和「辅助功能」两个列表并打开开关即可。
 
 ### macOS 版本支持的功能
 
 | 功能 | 说明 |
 |---|---|
-| 实时屏幕 / 单次截图 | 系统自带 `screencapture`，需「屏幕录制」权限 |
+| 实时屏幕 / 单次截图 | 系统自带 `screencapture` + `sips` 按面板「画质」档位与宽度压缩（默认 1024 宽，降低延迟），需「屏幕录制」权限 |
+| **鼠标键盘操控** | 用 CoreGraphics `CGEvent` 直接发事件（不经过访达/System Events，不会弹「Python 想要控制访达」提示）：移动、左/右/中键单击、双击、按下-拖动-松开、滚轮、发送任意文字（含中文）、方向键/回车/Esc/Tab/功能键与组合键；面板上的 Ctrl+* 在 Mac 上按 ⌘ 处理；需「辅助功能」权限（授权一次即可） |
 | 终端 | zsh 命令（`/bin/zsh -lc`），超时自动终止 |
 | 文件 | 浏览（含隐藏文件）、上传、下载、重命名、删除、新建文件夹 |
 | 进程 | 列表、结束进程 |
-| 系统/控制 | 系统信息、弹窗消息、剪贴板读写、锁屏 / 重启 / 关机 / 注销、卸载并退出 |
+| 系统/控制 | 系统信息、弹窗消息、剪贴板读写（与 Windows 互通）、锁屏 / 重启 / 关机 / 注销、卸载并退出 |
 | 键盘记录 | 不支持（macOS 系统限制） |
-| 鼠标键盘操控 | 部分实验性支持（点击 / 输入文字 / 特殊键，需「辅助功能」权限；拖动、滚轮不支持） |
 | 声音监听 / 摄像头 | macOS 版暂不支持 |
+
+### 更新记录
+
+- **v1.0.1**（当前）：macOS 远程鼠标键盘改用 CoreGraphics `CGEvent`（支持移动、中键、拖动、滚轮、中文输入、组合键，不再弹自动化授权提示）；macOS 截屏与实时推流按面板画质和宽度用 `sips` 压缩（约 570 KB → 100~150 KB/帧）；帧接口 `seq` 去重；LaunchAgent 改为经 `Python.app` 启动器运行以正确归属 TCC 权限；桌面控制台改为默认直连服务器 8443 端口（自签证书已自动忽略）并改成原生窗口程序，显著降低操控延迟。
+- **v1.0.0**：Windows 受控端 exe + macOS 脚本首版。
 
 ### macOS 卸载
 

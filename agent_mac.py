@@ -10,9 +10,14 @@
     --name 名称    设备上显示的程序名（默认 WinHealthSvc）
 
 它连接 HomeGuard 服务端（TLS + 证书指纹固定），之后可以在网页面板里
-看屏幕、截屏、开终端（zsh）、传文件、看/杀进程、发弹窗、读写剪贴板、锁屏/关机。
-首次截屏时 macOS 会弹出「屏幕录制」授权提示，请在 系统设置 → 隐私与安全性 →
-录屏与系统录音 里勾选「终端」(Terminal)，然后重新运行本脚本。
+看屏幕、截屏、远程控制鼠标键盘、开终端（zsh）、传文件、看/杀进程、发弹窗、
+读写剪贴板、锁屏/关机。
+
+需要提前给「Python」(Python.app) 两个权限（只授权一次，之后操控时不会弹窗）：
+  1) 系统设置 → 隐私与安全性 → 录屏与系统录音 → 点 + 添加 Python.app 并打开；
+  2) 系统设置 → 隐私与安全性 → 辅助功能 → 点 + 添加 Python.app 并打开。
+运行方式：LaunchAgent 直接用 Python.app/Contents/MacOS/Python 启动本脚本，
+这样 TCC 权限才会归属到「Python」名下。
 """
 import argparse
 import base64
@@ -122,14 +127,81 @@ def jpeg_size(data):
     return 0, 0
 
 
-def capture_jpeg():
-    """Screenshot via macOS built-in `screencapture` (needs Screen Recording permission)."""
+def python_app_executable():
+    """Return Apple CommandLineTools' Python.app launcher binary when running under it.
+
+    macOS TCC attributes Screen Recording to the `Python` app entry (com.apple.python3)
+    only when the job is started through Python.app/Contents/MacOS/Python. Running the
+    framework's bin/python3.9 directly gets denied ("does not allow prompting") even
+    after `Python` is switched on in System Settings.
+    """
+    try:
+        exe = os.path.realpath(sys.executable or "")
+        cand = os.path.normpath(os.path.join(os.path.dirname(exe), os.pardir, "Resources",
+                                             "Python.app", "Contents", "MacOS", "Python"))
+        if os.path.isfile(cand):
+            return cand
+    except Exception:
+        pass
+    return sys.executable or "/usr/bin/python3"
+
+
+def python_app_bundle():
+    exe = python_app_executable()
+    marker = ".app/Contents/MacOS/"
+    if marker in exe:
+        return exe.split(marker)[0] + ".app"
+    return ""
+
+
+def sips_compress(path, max_width=0, quality=0):
+    """Resize / recompress a JPEG in place with macOS built-in `sips` (stdlib only).
+    max_width: larger dimension in pixels (0 = keep); quality: JPEG 1-100 (0 = keep)."""
+    try:
+        max_width = int(max_width or 0)
+        quality = int(quality or 0)
+    except (TypeError, ValueError):
+        return False
+    if max_width <= 0 and quality <= 0:
+        return False
+    out = path + ".s.jpg"
+    argv = ["/usr/bin/sips"]
+    if max_width > 0:
+        argv += ["-Z", str(max_width)]
+    argv += ["-s", "format", "jpeg"]
+    if quality > 0:
+        argv += ["-s", "formatOptions", str(max(1, min(100, quality)))]
+    argv += [path, "--out", out]
+    try:
+        rc, _out, _err = run_cmd(argv, timeout=8)
+        if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+            os.replace(out, path)
+            return True
+    except Exception:
+        pass
+    try:
+        os.remove(out)
+    except OSError:
+        pass
+    return False
+
+
+def capture_jpeg(max_width=0, quality=0):
+    """Screenshot via macOS built-in `screencapture` (needs Screen Recording permission).
+    Optionally shrink with sips to keep stream bandwidth (and lag) low."""
     tmp = os.path.join(tempfile.gettempdir(), "hg_shot_%d.jpg" % int(time.time() * 1000))
     try:
         rc, _out, err = run_cmd(["/usr/sbin/screencapture", "-x", "-t", "jpg", tmp], timeout=10)
         if rc != 0 or not os.path.exists(tmp):
-            raise RuntimeError("截屏失败（请到 系统设置→隐私与安全性→录屏与系统录音 里勾选「终端」，然后重新运行）: %s"
-                               % err.decode("utf-8", "replace")[:120])
+            app = python_app_bundle()
+            if app:
+                hint = ("请到 系统设置→隐私与安全性→录屏与系统录音，点左下角 +，按 ⌘⇧G 输入 %s "
+                        "并添加，打开它的开关（需要输入 Mac 开机密码），然后重启受控端再试" % app)
+            else:
+                hint = "请到 系统设置→隐私与安全性→录屏与系统录音，把「终端」和「Python」的开关打开，然后重启受控端再试"
+            raise RuntimeError("没有屏幕录制权限：%s。原始错误: %s"
+                               % (hint, err.decode("utf-8", "replace")[:120]))
+        sips_compress(tmp, max_width, quality)
         with open(tmp, "rb") as f:
             data = f.read()
     finally:
@@ -138,23 +210,22 @@ def capture_jpeg():
         except OSError:
             pass
     if not data:
-        raise RuntimeError("截屏结果为空（屏幕录制权限可能尚未生效，请重新打开终端再试）")
+        raise RuntimeError("截屏结果为空（屏幕录制权限可能尚未生效，请到 系统设置→隐私与安全性→录屏与系统录音 确认已勾选后重启受控端）")
     w, h = jpeg_size(data)
     return data, w, h
 
 
 def screen_bounds():
-    """(width, height) of the main display in points."""
+    """(width, height) of the main display in points (CoreGraphics, no Apple Events)."""
     try:
-        rc, out, _ = run_cmd(["osascript", "-e", "tell application \"Finder\" to get bounds of window of desktop"], 5)
-        if rc == 0:
-            parts = [int(float(x.strip())) for x in out.decode().strip().split(",")]
-            if len(parts) == 4:
-                return parts[2] - parts[0], parts[3] - parts[1]
+        cg, _, _ = _cg()
+        b = cg.CGDisplayBounds(cg.CGMainDisplayID())
+        if b.size.w > 0 and b.size.h > 0:
+            return int(round(b.size.w)), int(round(b.size.h))
     except Exception:
         pass
     try:
-        rc, out, _ = run_cmd(["system_profiler", "SPDisplaysDataType"], 8)
+        rc, out, _ = run_cmd(["/usr/sbin/system_profiler", "SPDisplaysDataType"], 8)
         m = re.search(r"Resolution:\s*(\d+)\s*x\s*(\d+)", out.decode("utf-8", "replace"))
         if m:
             return int(m.group(1)), int(m.group(2))
@@ -189,8 +260,9 @@ class ScreenStream:
         evt = threading.Event()
         with self._lock:
             self._evt = evt
-            threading.Thread(target=self._loop, args=(evt, max(500, int(interval_ms))), daemon=True,
-                             name="screen-stream").start()
+            self._params = (int(quality or 0), int(max_width or 0))
+        threading.Thread(target=self._loop, args=(evt, max(500, int(interval_ms)), self._params),
+                         daemon=True, name="screen-stream").start()
 
     def stop(self):
         with self._lock:
@@ -198,11 +270,12 @@ class ScreenStream:
                 self._evt.set()
             self._evt = None
 
-    def _loop(self, evt, interval_ms):
+    def _loop(self, evt, interval_ms, params=(60, 1280)):
+        quality, max_width = params
         while not evt.is_set():
             t0 = time.time()
             try:
-                jpg, w, h = capture_jpeg()
+                jpg, w, h = capture_jpeg(max_width=max_width, quality=quality)
                 self.seq += 1
                 self.agent.send({"type": "event", "event": "screen", "seq": self.seq,
                                  "ts": int(time.time() * 1000), "w": w, "h": h,
@@ -276,13 +349,16 @@ def cmd_shell(agent, args):
 
 def cmd_screenshot(agent, args):
     t0 = time.time()
-    jpg, w, h = capture_jpeg()
+    jpg, w, h = capture_jpeg(max_width=int(args.get("max_width") or 0),
+                             quality=int(args.get("quality") or 0))
     return {"data": base64.b64encode(jpg).decode("ascii"), "w": w, "h": h, "bytes": len(jpg),
             "ms": int((time.time() - t0) * 1000), "ts": int(time.time() * 1000)}
 
 
 def cmd_screen_stream_start(agent, args):
-    agent.screen_stream.start(interval_ms=int(args.get("interval_ms") or 1000))
+    agent.screen_stream.start(interval_ms=int(args.get("interval_ms") or 1000),
+                              quality=int(args.get("quality") or 0),
+                              max_width=int(args.get("max_width") or 0))
     return {"streaming": True}
 
 
@@ -503,8 +579,11 @@ def cmd_power(agent, args):
     return {"ok": True, "action": action, "delay": delay, "output": ""}
 
 
-# ---- experimental input control via System Events (needs 辅助功能 permission) ----
-_MAC_KEYCODES = {"enter": 36, "tab": 48, "esc": 53, "escape": 53, "backspace": 51, "delete": 117,
+# ---- input control via CoreGraphics CGEvent ----
+# 直接向系统 HID 事件流投递鼠标/键盘事件：不经过 System Events / 访达，
+# 所以操控时 macOS 不会弹「Python 想要控制“访达”/System Events」这类提示；
+# 只需要一次「辅助功能」授权（提前加好 Python 即可）。
+_MAC_KEYCODES = {"enter": 36, "return": 36, "tab": 48, "esc": 53, "escape": 53, "backspace": 51, "delete": 117,
                  "left": 123, "right": 124, "down": 125, "up": 126, "space": 49,
                  "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
                  "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
@@ -514,53 +593,252 @@ _KEY_CODES = {"a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c
               "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
               "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38,
               "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47}
-_MODS = {"ctrl": "control down", "alt": "option down", "shift": "shift down", "win": "command down"}
+# 面板上的 Ctrl+* 按钮在 Mac 上按 ⌘ 处理（复制/粘贴/全选才是 Mac 的习惯）
+_MOD_KEYCODES = {"ctrl": 55, "win": 55, "cmd": 55, "command": 55, "alt": 58, "shift": 56}
+_MOD_FLAGS = {"ctrl": 0x00100000, "win": 0x00100000, "cmd": 0x00100000, "command": 0x00100000,
+              "alt": 0x00080000, "shift": 0x00020000}
+_CG_EVENT_MOVED = 5
+_MOUSE_EVENTS = {
+    ("left", "down"): 1, ("left", "up"): 2,
+    ("right", "down"): 3, ("right", "up"): 4,
+    ("middle", "down"): 25, ("middle", "up"): 26,
+    ("left", "drag"): 6, ("right", "drag"): 7, ("middle", "drag"): 27,
+}
+_MOUSE_BUTTON_NUM = {"left": 0, "right": 1, "middle": 2}
+_CG_CACHE = {}
+_DRAG = {"button": None, "x": 0.0, "y": 0.0}
+
+
+def _cg():
+    if _CG_CACHE:
+        return _CG_CACHE["cg"], _CG_CACHE["CGPoint"], _CG_CACHE["ctypes"]
+    import ctypes
+
+    class CGPoint(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    class CGSize(ctypes.Structure):
+        _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+    class CGRect(ctypes.Structure):
+        _fields_ = [("origin", CGPoint), ("size", CGSize)]
+
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cg.CGMainDisplayID.restype = ctypes.c_uint32
+    cg.CGDisplayBounds.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayBounds.restype = CGRect
+    cg.CGEventCreate.argtypes = [ctypes.c_void_p]
+    cg.CGEventCreate.restype = ctypes.c_void_p
+    cg.CGEventGetLocation.argtypes = [ctypes.c_void_p]
+    cg.CGEventGetLocation.restype = CGPoint
+    cg.CGEventCreateMouseEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, CGPoint, ctypes.c_uint32]
+    cg.CGEventCreateMouseEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+    cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+    cg.CGEventCreateScrollWheelEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32]
+    cg.CGEventCreateScrollWheelEvent.restype = ctypes.c_void_p
+    cg.CGEventKeyboardSetUnicodeString.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
+    cg.CGEventKeyboardSetUnicodeString.restype = None
+    cg.CGEventSetFlags.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    cg.CGEventSetFlags.restype = None
+    cg.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+    cg.CGEventSetIntegerValueField.restype = None
+    cg.CGEventPost.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
+    cg.CGEventPost.restype = None
+    cg.CFRelease.argtypes = [ctypes.c_void_p]
+    cg.CFRelease.restype = None
+    _CG_CACHE.update(cg=cg, CGPoint=CGPoint, ctypes=ctypes)
+    return cg, CGPoint, ctypes
+
+
+def _ax_trusted():
+    try:
+        import ctypes
+        a = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+        a.AXIsProcessTrusted.restype = ctypes.c_bool
+        return bool(a.AXIsProcessTrusted())
+    except Exception:
+        return False
+
+
+def _require_ax():
+    """Raise a clear, actionable error when the Accessibility permission is missing
+    (CGEventPost is silently dropped by macOS without it)."""
+    if _ax_trusted():
+        return
+    app = python_app_bundle()
+    if app:
+        hint = ("请到 系统设置→隐私与安全性→辅助功能，点左下角 +，按 ⌘⇧G 输入 %s "
+                "并添加，打开它的开关（需要输入 Mac 开机密码），然后重启受控端再试" % app)
+    else:
+        hint = "请到 系统设置→隐私与安全性→辅助功能，把「终端」和「Python」的开关打开，然后重启受控端再试"
+    raise RuntimeError("没有「辅助功能」权限（远程控制鼠标键盘需要）：%s" % hint)
+
+
+def _display_frame():
+    cg, _, _ = _cg()
+    b = cg.CGDisplayBounds(cg.CGMainDisplayID())
+    return b.origin.x, b.origin.y, max(1.0, b.size.w), max(1.0, b.size.h)
+
+
+def _norm_point(args):
+    """Panel sends normalized coords of the captured frame; convert to CGEvent points."""
+    ox, oy, w, h = _display_frame()
+    nx = min(1.0, max(0.0, float(args.get("nx", 0.5))))
+    ny = min(1.0, max(0.0, float(args.get("ny", 0.5))))
+    return ox + nx * w, oy + ny * h
+
+
+def _button(args):
+    b = str(args.get("button") or "left").lower()
+    if b not in ("left", "right", "middle"):
+        raise ValueError("不支持的鼠标键: %s" % b)
+    return b
+
+
+def _post_mouse(kind, x, y, button="left", click_state=0):
+    cg, CGPoint, _ = _cg()
+    ev = cg.CGEventCreateMouseEvent(None, kind, CGPoint(float(x), float(y)), _MOUSE_BUTTON_NUM[button])
+    if click_state:
+        cg.CGEventSetIntegerValueField(ev, 1, click_state)  # kCGMouseEventClickState
+    cg.CGEventPost(0, ev)  # kCGHIDEventTap
+    cg.CFRelease(ev)
+
+
+def _mouse_location():
+    try:
+        cg, _, _ = _cg()
+        ev = cg.CGEventCreate(None)
+        p = cg.CGEventGetLocation(ev)
+        cg.CFRelease(ev)
+        return p.x, p.y
+    except Exception:
+        return _DRAG["x"], _DRAG["y"]
+
+
+def _post_key(keycode, down, flags=0):
+    cg, _, _ = _cg()
+    ev = cg.CGEventCreateKeyboardEvent(None, int(keycode), bool(down))
+    if flags:
+        cg.CGEventSetFlags(ev, flags)
+    cg.CGEventPost(0, ev)
+    cg.CFRelease(ev)
 
 
 def cmd_mouse_move(agent, args):
-    w, h = screen_bounds()
-    x = int(round(min(1.0, max(0.0, float(args.get("nx", 0.5)))) * w))
-    y = int(round(min(1.0, max(0.0, float(args.get("ny", 0.5)))) * h))
-    # 仅做 click at 定位（System Events 无单独鼠标移动命令），标记为 best-effort
-    raise RuntimeError("macOS 版暂不支持鼠标移动（需辅助功能与额外工具）")
+    _require_ax()
+    x, y = _norm_point(args)
+    _DRAG["x"], _DRAG["y"] = x, y
+    b = _DRAG["button"]
+    if b:
+        _post_mouse(_MOUSE_EVENTS[(b, "drag")], x, y, b, 1)
+    else:
+        _post_mouse(_CG_EVENT_MOVED, x, y)
+    return {"ok": True, "x": int(round(x)), "y": int(round(y))}
 
 
 def cmd_mouse_click(agent, args):
-    w, h = screen_bounds()
-    x = int(round(min(1.0, max(0.0, float(args.get("nx", 0.5)))) * w))
-    y = int(round(min(1.0, max(0.0, float(args.get("ny", 0.5)))) * h))
-    osa('tell application "System Events" to click at {%d, %d}' % (x, y))
-    return {"ok": True, "x": x, "y": y, "button": "left", "double": False}
+    _require_ax()
+    b = _button(args)
+    x, y = _norm_point(args)
+    _post_mouse(_CG_EVENT_MOVED, x, y)
+    time.sleep(0.03)
+    times = 2 if args.get("double") else 1
+    for i in range(times):
+        cs = i + 1
+        _post_mouse(_MOUSE_EVENTS[(b, "down")], x, y, b, cs)
+        time.sleep(0.04)
+        _post_mouse(_MOUSE_EVENTS[(b, "up")], x, y, b, cs)
+        time.sleep(0.07)
+    return {"ok": True, "x": int(round(x)), "y": int(round(y)), "button": b, "double": times == 2}
 
 
-def _unsupported_mouse(agent, args):
-    raise RuntimeError("macOS 版暂不支持此鼠标操作（拖动/滚轮）")
+def cmd_mouse_down(agent, args):
+    _require_ax()
+    b = _button(args)
+    x, y = _norm_point(args)
+    _post_mouse(_CG_EVENT_MOVED, x, y)
+    time.sleep(0.02)
+    _post_mouse(_MOUSE_EVENTS[(b, "down")], x, y, b, 1)
+    _DRAG.update({"button": b, "x": x, "y": y})
+    return {"ok": True, "x": int(round(x)), "y": int(round(y)), "button": b}
+
+
+def cmd_mouse_up(agent, args):
+    _require_ax()
+    b = _button(args)
+    x, y = _mouse_location()
+    _post_mouse(_MOUSE_EVENTS[(b, "up")], x, y, b, 1)
+    _DRAG["button"] = None
+    return {"ok": True, "button": b}
+
+
+def cmd_mouse_scroll(agent, args):
+    _require_ax()
+    notches = max(-20, min(20, int(args.get("notches") or 0)))
+    if args.get("nx") is not None and args.get("ny") is not None:
+        x, y = _norm_point(args)
+        _post_mouse(_CG_EVENT_MOVED, x, y)
+        time.sleep(0.02)
+    cg, _, _ = _cg()
+    ev = cg.CGEventCreateScrollWheelEvent(None, 1, 1, int(notches))  # kCGScrollEventUnitLine
+    cg.CGEventPost(0, ev)
+    cg.CFRelease(ev)
+    return {"ok": True, "notches": notches}
 
 
 def cmd_type_text(agent, args):
+    _require_ax()
     text = str(args.get("text") or "")
     if not text:
         return {"ok": True, "sent": 0}
-    rc, _, _ = run_cmd(["pbcopy"], 5, input_data=text.encode("utf-8"))
-    if rc != 0:
-        raise RuntimeError("pbcopy 失败")
-    osa('tell application "System Events" to keystroke "v" using command down')
-    return {"ok": True, "sent": len(text)}
+    if len(text) > 2000:
+        raise ValueError("一次最多发送 2000 个字符")
+    cg, _, ctypes = _cg()
+    raw = text.encode("utf-16-le")
+    total = len(raw) // 2
+    i = 0
+    while i < total:
+        n = min(16, total - i)
+        if i + n < total and n >= 2:
+            last = struct.unpack_from("<H", raw, 2 * (i + n - 1))[0]
+            if 0xD800 <= last <= 0xDBFF:  # don't split a surrogate pair
+                n -= 1
+        arr = (ctypes.c_uint16 * n).from_buffer_copy(raw[2 * i:2 * (i + n)])
+        down = cg.CGEventCreateKeyboardEvent(None, 0, True)
+        cg.CGEventKeyboardSetUnicodeString(down, n, ctypes.cast(arr, ctypes.c_void_p))
+        cg.CGEventPost(0, down)
+        cg.CFRelease(down)
+        up = cg.CGEventCreateKeyboardEvent(None, 0, False)
+        cg.CGEventPost(0, up)
+        cg.CFRelease(up)
+        time.sleep(0.012)
+        i += n
+    return {"ok": True, "sent": total}
 
 
 def cmd_key_press(agent, args):
+    _require_ax()
     key = str(args.get("key") or "").lower()
-    mods = [str(m).lower() for m in (args.get("mods") or []) if str(m).lower() in _MODS]
-    using = ", ".join(_MODS[m] for m in mods)
-    if key in _MAC_KEYCODES:
-        stmt = "key code %d" % _MAC_KEYCODES[key]
-    elif key in _KEY_CODES:
-        stmt = "key code %d" % _KEY_CODES[key]
-    else:
+    mods = [str(m).lower() for m in (args.get("mods") or []) if str(m).lower() in _MOD_FLAGS]
+    kc = _MAC_KEYCODES.get(key)
+    if kc is None:
+        kc = _KEY_CODES.get(key)
+    if kc is None:
         raise ValueError("未知按键: %r" % key)
-    if using:
-        stmt += " using {%s}" % using
-    osa('tell application "System Events" to ' + stmt)
+    flags = 0
+    for m in mods:
+        _post_key(_MOD_KEYCODES[m], True, flags)
+        flags |= _MOD_FLAGS[m]
+        time.sleep(0.012)
+    _post_key(kc, True, flags)
+    time.sleep(0.02)
+    _post_key(kc, False, flags)
+    time.sleep(0.012)
+    for m in reversed(mods):
+        flags &= ~_MOD_FLAGS[m]
+        _post_key(_MOD_KEYCODES[m], False, flags)
+        time.sleep(0.012)
     return {"ok": True, "key": key, "mods": mods}
 
 
@@ -586,7 +864,7 @@ def install_persistence():
     if os.path.abspath(src) != os.path.abspath(target):
         shutil.copy2(src, target)
         copied = True
-    py = sys.executable or "/usr/bin/python3"
+    py = python_app_executable()
     args = [py, target, "--host", CFG["host"], "--port", str(CFG["port"]), "--pin", CFG["pin"],
             "--name", CFG["name"], "--no-persist"]
     pl = {"Label": AGENT_LABEL, "ProgramArguments": args, "RunAtLoad": True, "KeepAlive": True,
@@ -651,7 +929,7 @@ HANDLERS = {
     "msgbox": cmd_msgbox, "clipboard_get": cmd_clipboard_get, "clipboard_set": cmd_clipboard_set,
     "power": cmd_power,
     "mouse_move": cmd_mouse_move, "mouse_click": cmd_mouse_click,
-    "mouse_down": _unsupported_mouse, "mouse_up": _unsupported_mouse, "mouse_scroll": _unsupported_mouse,
+    "mouse_down": cmd_mouse_down, "mouse_up": cmd_mouse_up, "mouse_scroll": cmd_mouse_scroll,
     "type_text": cmd_type_text, "key_press": cmd_key_press,
     "audio_record": _unsupported("声音采集"), "audio_stream_start": _unsupported("实时声音"),
     "audio_stream_stop": _unsupported("实时声音"), "webcam_photo": _unsupported("摄像头"),
@@ -690,8 +968,13 @@ class FrameReader:
                     return json.loads(data.decode("utf-8"))
             try:
                 chunk = self.sock.recv(65536)
-            except (socket.timeout, TimeoutError, ssl.SSLWantReadError):
+            except (socket.timeout, TimeoutError, ssl.SSLWantReadError, ssl.SSLWantWriteError,
+                    BlockingIOError):
                 return None
+            except OSError as e:
+                if getattr(e, "errno", None) in (11, 35, 10035):  # EAGAIN / EWOULDBLOCK
+                    return None
+                raise
             if not chunk:
                 raise ConnectionError("connection closed by server")
             self.buf += chunk
