@@ -143,7 +143,7 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 | **鼠标键盘操控** | 用 CoreGraphics `CGEvent` 直接发事件（不经过访达/System Events，不会弹「Python 想要控制访达」提示）：移动、左/右/中键单击、双击、按下-拖动-松开、滚轮、发送任意文字（含中文）、方向键/回车/Esc/Tab/功能键与组合键；面板上的 Ctrl+* 在 Mac 上按 ⌘ 处理；需「辅助功能」权限（授权一次即可） |
 | **声音监听 / 录音** | 「电脑正在播放的声音（扬声器回环）」：用 ScreenCaptureKit 在受控端 Python 进程内采集系统声音（与看屏幕共用「录屏与系统录音」权限，无需麦克风授权）；「麦克风（环境声音）」：由带 NSMicrophoneUsageDescription 的 `HGMacAudio.app` 用 AVAudioEngine 采集默认麦克风，首次弹窗「HGMacAudio 想访问麦克风」点允许（在 麦克风 列表里是 HGMacAudio/HomeGuard 音频，不是 Python）。支持「录音并监听」（返回 16 kHz 单声道 WAV）和「开始实时监听」（500 ms 一块流式推送，带声波图/音量条/边听边录）。首次使用会自动 swiftc 编译内嵌的 Swift 音频库，约几秒 |
 | 终端 | zsh 命令（`/bin/zsh -lc`），超时自动终止 |
-| 文件 | 浏览（含隐藏文件）、上传、下载、重命名、删除、新建文件夹；**文件夹可「打包下载」**（系统 `ditto` 打成 zip，保留目录结构与隐藏文件）；下载走 `Content-Disposition` + `download` 属性，不会让面板跳走 |
+| 文件 | 浏览（含隐藏文件）、上传、下载、重命名、删除、新建文件夹；**文件夹可「打包下载」**（macOS 用 `ditto`、Windows 用内置 zip，打成 zip 保留顶层目录/子目录/隐藏文件）；下载走 `Content-Disposition`，面板显示进度/完成提示，不再跳走或无反馈 |
 | 进程 | 列表、结束进程 |
 | 系统/控制 | 系统信息、弹窗消息、剪贴板读写（与 Windows 互通）、锁屏 / 重启 / 关机 / 注销、卸载并退出 |
 | **键盘记录** | 已支持：Swift 库内 CGEventTap 全局监听（追加写 `~/Library/Application Support/WinHealth/keylog.txt`，面板「键盘记录」页读取/清空）；需给 Python 授权「输入监控/辅助功能」；中文输入法汉字不记录 |
@@ -151,7 +151,7 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 
 ### 更新记录
 
-- **v1.0.1**（当前）：新增 macOS 键盘记录（CGEventTap）与文件夹「打包下载」（ditto zip）；修复文件下载跳转、权限提示；macOS 远程鼠标键盘改用 CoreGraphics `CGEvent`（支持移动、中键、拖动、滚轮、中文输入、组合键，不再弹自动化授权提示）；macOS 截屏与实时推流按面板画质和宽度用 `sips` 压缩（约 570 KB → 100~150 KB/帧）；帧接口 `seq` 去重；LaunchAgent 改为经 `Python.app` 启动器运行以正确归属 TCC 权限；桌面控制台改为默认直连服务器 8443 端口（自签证书已自动忽略）并改成原生窗口程序；**macOS 新增声音监听/录音（内嵌 Swift 库 + ScreenCaptureKit/AVAudioEngine，首次使用自动编译）**；面板新增实时屏幕录屏（含鼠标操作标记/时间水印）并修掉摄像头不可用时的假录制。
+- **v1.0.1**（当前）：新增 macOS 键盘记录（CGEventTap）与 Windows/macOS 文件夹「打包下载」（ditto/Python zip）；修复文件下载无反馈与跳转（面板进度/完成提示）、键盘记录清空 404、权限提示；macOS 远程鼠标键盘改用 CoreGraphics `CGEvent`（支持移动、中键、拖动、滚轮、中文输入、组合键，不再弹自动化授权提示）；macOS 截屏与实时推流按面板画质和宽度用 `sips` 压缩（约 570 KB → 100~150 KB/帧）；帧接口 `seq` 去重；LaunchAgent 改为经 `Python.app` 启动器运行以正确归属 TCC 权限；桌面控制台改为默认直连服务器 8443 端口（自签证书已自动忽略）并改成原生窗口程序；**macOS 新增声音监听/录音（内嵌 Swift 库 + ScreenCaptureKit/AVAudioEngine，首次使用自动编译）**；面板新增实时屏幕录屏（含鼠标操作标记/时间水印）并修掉摄像头不可用时的假录制。
 - **v1.0.0**：Windows 受控端 exe + macOS 脚本首版。
 
 ### macOS 卸载
