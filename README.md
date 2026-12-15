@@ -25,6 +25,21 @@
 
 > 两种受控端用的是同一个服务端、同一个控制面板：Windows 设备显示版本 `1.0.0`，Mac 设备显示 `1.0.0-mac`。
 
+### 国内网络打不开 GitHub 怎么办
+
+同一套受控端文件也放在面板域名的**下载镜像**里（在同一个 VPS 上、走已有的 Cloudflare 隧道，不依赖 GitHub，国内网络可直接打开）：
+
+- **下载页**：<https://sjk.20082020.xyz/dl/>
+- Windows：<https://sjk.20082020.xyz/dl/WinHealthSvc.exe>
+- macOS：<https://sjk.20082020.xyz/dl/HomeGuardAgent-mac.zip> ・ <https://sjk.20082020.xyz/dl/agent_mac.py>
+- 说明文档：<https://sjk.20082020.xyz/dl/%E5%AE%89%E8%A3%85%E4%B8%8E%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md>
+
+macOS 命令行方式也可以直接从镜像下载：
+
+```bash
+curl -fsSL https://sjk.20082020.xyz/dl/agent_mac.py -o /tmp/hg_mac.py && python3 /tmp/hg_mac.py --host <你的服务器IP> --port 4443 --pin <证书PIN>
+```
+
 ---
 
 ## 一、Windows 系统
