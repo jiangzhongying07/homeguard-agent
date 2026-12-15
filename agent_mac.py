@@ -13,16 +13,19 @@
 看屏幕、截屏、远程控制鼠标键盘、开终端（zsh）、传文件、看/杀进程、发弹窗、
 读写剪贴板、锁屏/关机。
 
-需要提前给「Python」(Python.app) 两个权限（只授权一次，之后操控时不会弹窗）：
-  1) 系统设置 → 隐私与安全性 → 录屏与系统录音 → 点 + 添加 Python.app 并打开；
-  2) 系统设置 → 隐私与安全性 → 辅助功能 → 点 + 添加 Python.app 并打开。
+需要提前给「Python」(Python.app) 的权限（只授权一次，之后不会再弹窗）：
+  1) 隐私与安全性 → 录屏与系统录音：点 + 添加 Python.app 并打开（看屏幕 + 采集电脑播放的声音）；
+  2) 隐私与安全性 → 辅助功能：点 + 添加 Python.app 并打开（远程控制鼠标键盘）；
+  3) 隐私与安全性 → 麦克风（可选，仅「麦克风」来源的监听/录音需要）：打开 Python 的开关。
 运行方式：LaunchAgent 直接用 Python.app/Contents/MacOS/Python 启动本脚本，
 这样 TCC 权限才会归属到「Python」名下。
+声音采集由内嵌的 Swift 库（ScreenCaptureKit / AVAudioEngine）在 Python 进程内完成（首次用时自动用 swiftc 编译）。
 """
 import argparse
 import base64
 import hashlib
 import hmac
+import io
 import json
 import logging
 import logging.handlers
@@ -293,6 +296,538 @@ class ScreenStream:
 
 
 # ---------------------------------------------------------------------------
+# audio capture (system audio via ScreenCaptureKit / microphone via AVAudioEngine)
+# 用内嵌的 Swift 库在 *本 Python 进程内* 用 ctypes 加载调用：macOS TCC 会认到
+# 已授权「录屏与系统录音」的 Python.app 身上，系统声音采集不再被拒。
+# ---------------------------------------------------------------------------
+AUDIO_LIB_SRC = r"""// HomeGuard macOS audio capture library (loaded into the Python.app process via ctypes).
+// Because it runs *inside* the already Screen-Recording-authorized Python.app process,
+// ScreenCaptureKit system-audio capture passes TCC (a separate helper binary does not).
+//
+// C API (compiled: swiftc -O -swift-version 5 -emit-library -o hg_audio_mac.dylib ...):
+//   int  hg_audio_capture(const char *mode, const char *out_path, double seconds,
+//                         char *errbuf, int errlen);
+//        mode = "system" (what the Mac is playing, ScreenCaptureKit) or "mic" (microphone)
+//        seconds > 0: capture that many seconds then return 0; <= 0: run until hg_audio_stop()
+//        writes raw PCM 16 kHz mono signed 16-bit little-endian to out_path. Returns 0 ok, -1 error.
+//   int  hg_audio_stop(void);   // ask a running hg_audio_capture() to finish
+import Foundation
+import AVFoundation
+import ScreenCaptureKit
+import CoreMedia
+import CoreAudio
+
+let TARGET_RATE: Double = 16000.0
+
+let gStopLock = NSLock()
+var gStop = false
+
+func shouldStop() -> Bool {
+    gStopLock.lock()
+    let v = gStop
+    gStopLock.unlock()
+    return v
+}
+
+func setErr(_ buf: UnsafeMutablePointer<CChar>?, _ len: Int32, _ msg: String) {
+    guard let b = buf, len > 1 else { return }
+    let bytes = Array(msg.utf8.prefix(Int(len) - 1))
+    for (i, byte) in bytes.enumerated() { b[i] = CChar(bitPattern: byte) }
+    b[bytes.count] = 0
+}
+
+func dbg(_ msg: String) {
+    if ProcessInfo.processInfo.environment["HG_AUDIO_DEBUG"] == "1" {
+        let line = "hg_audio_lib[debug]: " + msg + "\n"
+        if let d = line.data(using: .utf8) { FileHandle.standardError.write(d) }
+    }
+}
+
+final class Downsampler {
+    let step: Double
+    var pending: [Float] = []
+    var phase: Double = 0
+
+    init(srcRate: Double) {
+        step = max(1.0, srcRate / TARGET_RATE)
+        pending.reserveCapacity(2048)
+    }
+
+    func feed(_ samples: [Float]) -> [Int16] {
+        if samples.isEmpty { return [] }
+        pending.append(contentsOf: samples)
+        var out: [Int16] = []
+        out.reserveCapacity(Int(Double(pending.count) / step) + 2)
+        while Int(phase) + 1 < pending.count {
+            let idx = Int(phase)
+            let frac = Float(phase - Double(idx))
+            let a = pending[idx]
+            let b = pending[idx + 1]
+            let v = a + (b - a) * frac
+            let clamped = max(-1.0, min(1.0, v))
+            out.append(Int16(clamped * 32767.0))
+            phase += step
+        }
+        let drop = Int(phase)
+        if drop > 0 && drop <= pending.count {
+            pending.removeFirst(drop)
+            phase -= Double(drop)
+        }
+        return out
+    }
+}
+
+final class PcmWriter {
+    let fh: FileHandle
+    init(_ fh: FileHandle) { self.fh = fh }
+    func write(_ pcm: [Int16]) {
+        if pcm.isEmpty { return }
+        let data = pcm.withUnsafeBufferPointer { buf -> Data in
+            return Data(buffer: buf)
+        }
+        fh.write(data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// system audio via ScreenCaptureKit (must run inside the allowed Python process)
+// ---------------------------------------------------------------------------
+final class AudioOutput: NSObject, SCStreamOutput, SCStreamDelegate {
+    let ds: Downsampler
+    let writer: PcmWriter
+    var count = 0
+
+    init(ds: Downsampler, writer: PcmWriter) {
+        self.ds = ds
+        self.writer = writer
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .audio, sampleBuffer.isValid else { return }
+        guard let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) else { return }
+        let asbd = asbdPtr.pointee
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let bits = Int(asbd.mBitsPerChannel)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let nonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        if count == 0 {
+            dbg("asbd rate=\(asbd.mSampleRate) ch=\(channels) bits=\(bits) float=\(isFloat) nonInterleaved=\(nonInterleaved)")
+        }
+        count += 1
+
+        do {
+            try sampleBuffer.withAudioBufferList { abl, _ in
+                let nbuf = Int(abl.count)
+                if nbuf == 0 { return }
+                var chan: [[Float]] = []
+                for b in abl {
+                    guard let data = b.mData else { continue }
+                    let byteCount = Int(b.mDataByteSize)
+                    if byteCount <= 0 { continue }
+                    var arr: [Float] = []
+                    if isFloat && bits == 32 {
+                        let n = byteCount / MemoryLayout<Float32>.size
+                        let p = data.bindMemory(to: Float32.self, capacity: n)
+                        if nbuf == 1 && channels > 1 && !nonInterleaved {
+                            // 单缓冲交织：直接混成单声道
+                            let frames = n / channels
+                            arr.reserveCapacity(frames)
+                            for f in 0..<frames {
+                                var v: Float = 0
+                                for c in 0..<channels { v += p[f * channels + c] }
+                                arr.append(v / Float(channels))
+                            }
+                        } else {
+                            arr.reserveCapacity(n)
+                            for i in 0..<n { arr.append(p[i]) }
+                        }
+                    } else if bits == 16 {
+                        let n = byteCount / MemoryLayout<Int16>.size
+                        let p = data.bindMemory(to: Int16.self, capacity: n)
+                        if nbuf == 1 && channels > 1 && !nonInterleaved {
+                            let frames = n / channels
+                            arr.reserveCapacity(frames)
+                            for f in 0..<frames {
+                                var v: Float = 0
+                                for c in 0..<channels { v += Float(p[f * channels + c]) }
+                                arr.append(v / Float(channels) / 32768.0)
+                            }
+                        } else {
+                            arr.reserveCapacity(n)
+                            for i in 0..<n { arr.append(Float(p[i]) / 32768.0) }
+                        }
+                    }
+                    if !arr.isEmpty { chan.append(arr) }
+                }
+                if chan.isEmpty { return }
+                var mono: [Float]
+                if chan.count == 1 {
+                    mono = chan[0]
+                } else {
+                    var frames = Int.max
+                    for a in chan { if a.count < frames { frames = a.count } }
+                    if frames <= 0 || frames == Int.max { return }
+                    mono = [Float](repeating: 0, count: frames)
+                    for a in chan {
+                        for i in 0..<frames { mono[i] += a[i] }
+                    }
+                    let inv = 1.0 / Float(chan.count)
+                    for i in 0..<frames { mono[i] *= inv }
+                }
+                if count <= 3 { dbg("nbuf=\(nbuf) mono=\(mono.count) first=\(mono.first ?? 0)") }
+                self.writer.write(self.ds.feed(mono))
+            }
+        } catch {
+            if count <= 3 { dbg("withAudioBufferList err: \(error.localizedDescription)") }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        dbg("sck stopped with error: \(error.localizedDescription)")
+    }
+}
+
+final class IgnoreScreen: NSObject, SCStreamOutput {
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {}
+}
+
+func syncAsync<T>(_ op: @escaping () async throws -> T) throws -> T {
+    let sem = DispatchSemaphore(value: 0)
+    var result: Result<T, Error>?
+    Task {
+        do { result = .success(try await op()) } catch { result = .failure(error) }
+        sem.signal()
+    }
+    sem.wait()
+    guard let r = result else {
+        throw NSError(domain: "hg", code: 9, userInfo: [NSLocalizedDescriptionKey: "内部错误：异步任务未返回"])
+    }
+    return try r.get()
+}
+
+func runSystem(seconds: Double, writer: PcmWriter) throws {
+    try syncAsync {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+            throw NSError(domain: "hg", code: 2, userInfo: [NSLocalizedDescriptionKey: "没有可捕获的显示器（ScreenCaptureKit 未就绪）"])
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let cfg = SCStreamConfiguration()
+        cfg.capturesAudio = true
+        cfg.excludesCurrentProcessAudio = true
+        cfg.sampleRate = 48000
+        cfg.channelCount = 2
+        cfg.width = 64
+        cfg.height = 64
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        cfg.showsCursor = false
+        let out = AudioOutput(ds: Downsampler(srcRate: Double(cfg.sampleRate)), writer: writer)
+        let stream = SCStream(filter: filter, configuration: cfg, delegate: out)
+        try stream.addStreamOutput(out, type: .audio, sampleHandlerQueue: DispatchQueue(label: "hg.audio.sck"))
+        let ign = IgnoreScreen()
+        try? stream.addStreamOutput(ign, type: .screen, sampleHandlerQueue: DispatchQueue(label: "hg.audio.screen"))
+        dbg("starting system capture ...")
+        try await stream.startCapture()
+        dbg("system capture started")
+        let t0 = Date()
+        while true {
+            if shouldStop() { break }
+            if seconds > 0 && Date().timeIntervalSince(t0) >= seconds { break }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        try? await stream.stopCapture()
+        dbg("system capture stopped")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// microphone via AVAudioEngine
+// ---------------------------------------------------------------------------
+func requestMicError() -> String? {
+    var status = AVCaptureDevice.authorizationStatus(for: .audio)
+    if status == .notDetermined {
+        let sem = DispatchSemaphore(value: 0)
+        AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+        _ = sem.wait(timeout: .now() + 15)
+        status = AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+    if status == .authorized { return nil }
+    if status == .denied || status == .restricted {
+        return "没有麦克风权限：请到 系统设置→隐私与安全性→麦克风，打开 Python 的开关（没有就点 + 添加 Python.app），然后重启受控端"
+    }
+    return "麦克风授权未完成（状态 \(status.rawValue)），请到 系统设置→隐私与安全性→麦克风 确认已允许 Python"
+}
+
+func runMic(seconds: Double, writer: PcmWriter) throws {
+    if let err = requestMicError() {
+        throw NSError(domain: "hg", code: 3, userInfo: [NSLocalizedDescriptionKey: err])
+    }
+    let engine = AVAudioEngine()
+    let input = engine.inputNode
+    let fmt = input.outputFormat(forBus: 0)
+    dbg("mic format rate=\(fmt.sampleRate) ch=\(fmt.channelCount)")
+    if fmt.sampleRate <= 0 || fmt.channelCount == 0 {
+        throw NSError(domain: "hg", code: 4, userInfo: [NSLocalizedDescriptionKey: "没有可用的麦克风输入设备"])
+    }
+    let ds = Downsampler(srcRate: fmt.sampleRate)
+    input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { buffer, _ in
+        guard let chData = buffer.floatChannelData else { return }
+        let n = Int(buffer.frameLength)
+        let ch = Int(buffer.format.channelCount)
+        if n <= 0 { return }
+        var mono = [Float](repeating: 0, count: n)
+        if ch <= 1 {
+            let p = chData[0]
+            for i in 0..<n { mono[i] = p[i] }
+        } else {
+            let inv = 1.0 / Float(ch)
+            for c in 0..<ch {
+                let p = chData[c]
+                for i in 0..<n { mono[i] += p[i] * inv }
+            }
+        }
+        writer.write(ds.feed(mono))
+    }
+    engine.prepare()
+    try engine.start()
+    let t0 = Date()
+    while true {
+        if shouldStop() { break }
+        if seconds > 0 && Date().timeIntervalSince(t0) >= seconds { break }
+        usleep(50_000)
+    }
+    engine.stop()
+}
+
+@_cdecl("hg_audio_stop")
+public func hg_audio_stop() -> Int32 {
+    gStopLock.lock()
+    gStop = true
+    gStopLock.unlock()
+    return 0
+}
+
+@_cdecl("hg_audio_capture")
+public func hg_audio_capture(_ modeC: UnsafePointer<CChar>?, _ pathC: UnsafePointer<CChar>?,
+                             _ seconds: Double, _ errBuf: UnsafeMutablePointer<CChar>?, _ errLen: Int32) -> Int32 {
+    gStopLock.lock()
+    gStop = false
+    gStopLock.unlock()
+    guard let modeC = modeC, let pathC = pathC else {
+        setErr(errBuf, errLen, "参数为空")
+        return -1
+    }
+    let mode = String(cString: modeC).lowercased()
+    let path = String(cString: pathC)
+    do {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: path) { try? fm.removeItem(atPath: path) }
+        guard fm.createFile(atPath: path, contents: nil, attributes: nil),
+              let fh = FileHandle(forWritingAtPath: path) else {
+            setErr(errBuf, errLen, "无法创建音频输出文件: \(path)")
+            return -1
+        }
+        defer { try? fh.close() }
+        let writer = PcmWriter(fh)
+        if mode == "system" {
+            try runSystem(seconds: seconds, writer: writer)
+        } else if mode == "mic" {
+            try runMic(seconds: seconds, writer: writer)
+        } else {
+            setErr(errBuf, errLen, "未知模式: \(mode)")
+            return -1
+        }
+        return 0
+    } catch {
+        setErr(errBuf, errLen, error.localizedDescription)
+        return -1
+    }
+}
+"""
+
+_audio_lib = None
+_audio_lib_lock = threading.Lock()
+
+
+def audio_lib_path():
+    return os.path.join(data_dir(), "hg_audio_mac.dylib")
+
+
+def ensure_audio_lib():
+    """首次使用时用系统自带 swiftc 编译内嵌的 Swift 音频库，返回 ctypes 库句柄。"""
+    global _audio_lib
+    with _audio_lib_lock:
+        if _audio_lib is not None:
+            return _audio_lib
+        d = data_dir()
+        swift_path = os.path.join(d, "hg_audio_mac_lib.swift")
+        lib_path = audio_lib_path()
+        src = AUDIO_LIB_SRC.encode("utf-8")
+        try:
+            old = open(swift_path, "rb").read()
+        except OSError:
+            old = b""
+        need_build = (old != src) or (not os.path.isfile(lib_path)) or (os.path.getsize(lib_path) == 0)
+        if need_build:
+            with open(swift_path, "wb") as f:
+                f.write(src)
+            swiftc = "/usr/bin/swiftc"
+            if not os.path.isfile(swiftc):
+                raise RuntimeError("macOS 声音功能需要系统自带 swiftc（请先安装命令行开发者工具：xcode-select --install，装好后再重启受控端）")
+            tmp = lib_path + ".tmp.%d" % os.getpid()
+            rc, out, err = run_cmd([swiftc, "-O", "-swift-version", "5", "-emit-library", "-o", tmp, swift_path], timeout=300)
+            if rc != 0 or not os.path.isfile(tmp):
+                raise RuntimeError("编译 macOS 声音组件失败: %s" % decode(err)[-300:])
+            os.replace(tmp, lib_path)
+        import ctypes
+        lib = ctypes.CDLL(lib_path)
+        lib.hg_audio_capture.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_double, ctypes.c_char_p, ctypes.c_int]
+        lib.hg_audio_capture.restype = ctypes.c_int
+        lib.hg_audio_stop.argtypes = []
+        lib.hg_audio_stop.restype = ctypes.c_int
+        _audio_lib = lib
+        return lib
+
+
+def pcm16_to_wav(pcm, rate=16000):
+    import wave as _wave
+    buf = io.BytesIO()
+    with _wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+class MacAudioStream:
+    """实时声音：Swift 库把 16k 单声道 s16le PCM 写进临时文件，这里边读边切成块
+    以 event/audio 发给服务端（与 Windows 版协议一致）。"""
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.thread = None
+        self.reader = None
+        self._evt = None
+        self.raw_path = os.path.join(tempfile.gettempdir(), "hg_audio_stream_%d.raw" % os.getpid())
+        self.seq = 0
+        self.chunk_bytes = 16000
+        self.cap_rc = None
+        self.cap_err = ""
+        self.user_stop = False
+        self.mode = "system"
+
+    def start(self, mode="system", chunk_ms=500):
+        self.stop()
+        mode = (mode or "system").lower()
+        if mode not in ("system", "mic"):
+            raise ValueError("mode 必须是 system 或 mic")
+        lib = ensure_audio_lib()
+        try:
+            chunk_ms = max(100, min(2000, int(chunk_ms or 500)))
+        except (TypeError, ValueError):
+            chunk_ms = 500
+        self.chunk_bytes = int(16000 * chunk_ms / 1000.0) * 2
+        self.mode = mode
+        self.seq = 0
+        self.cap_rc = None
+        self.cap_err = ""
+        self.user_stop = False
+        started = threading.Event()
+        evt = threading.Event()
+        self._evt = evt
+
+        def cap():
+            import ctypes
+            err = ctypes.create_string_buffer(512)
+            started.set()
+            try:
+                rc = lib.hg_audio_capture(mode.encode("utf-8"), self.raw_path.encode("utf-8"),
+                                          ctypes.c_double(0.0), err, 512)
+                self.cap_rc = int(rc)
+                self.cap_err = err.value.decode("utf-8", "replace")
+            except Exception as e:
+                self.cap_rc = -1
+                self.cap_err = str(e)
+            evt.set()
+
+        self.thread = threading.Thread(target=cap, daemon=True, name="mac-audio-cap")
+        self.thread.start()
+        started.wait(2.0)
+        time.sleep(0.08)  # 让 lib 进入 capture 并重置 stop 标志
+        self.reader = threading.Thread(target=self._read_loop, args=(evt,), daemon=True, name="mac-audio-read")
+        self.reader.start()
+
+    def _read_loop(self, evt):
+        path = self.raw_path
+        f = None
+        buf = bytearray()
+        try:
+            t0 = time.time()
+            while not os.path.exists(path):
+                if evt.is_set() or time.time() - t0 > 12:
+                    return
+                time.sleep(0.03)
+            f = open(path, "rb")
+            while True:
+                data = f.read(65536)
+                if data:
+                    buf += data
+                    while len(buf) >= self.chunk_bytes:
+                        chunk = bytes(buf[:self.chunk_bytes])
+                        del buf[:self.chunk_bytes]
+                        self.seq += 1
+                        self.agent.send({"type": "event", "event": "audio", "seq": self.seq,
+                                         "ts": int(time.time() * 1000), "rate": 16000,
+                                         "data": base64.b64encode(chunk).decode("ascii")})
+                elif evt.is_set():
+                    break
+                else:
+                    time.sleep(0.03)
+        except Exception:
+            pass
+        finally:
+            try:
+                if f is not None:
+                    f.close()
+            except Exception:
+                pass
+        if self.cap_rc not in (0, None) and not self.user_stop and self.agent.alive:
+            try:
+                self.agent.send({"type": "event", "event": "audio_error",
+                                 "error": self.cap_err or ("Mac 声音采集失败 (rc=%s)" % self.cap_rc)})
+            except Exception:
+                pass
+
+    def stop(self):
+        self.user_stop = True
+        evt = self._evt
+        if evt is not None:
+            evt.set()
+        lib = _audio_lib
+        if lib is not None:
+            try:
+                lib.hg_audio_stop()
+            except Exception:
+                pass
+        th = self.thread
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+        rd = self.reader
+        if rd is not None and rd.is_alive():
+            rd.join(timeout=1.0)
+        self.thread = None
+        self.reader = None
+        self._evt = None
+        try:
+            if os.path.exists(self.raw_path):
+                os.remove(self.raw_path)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # command handlers
 # ---------------------------------------------------------------------------
 def cmd_ping(agent, args):
@@ -364,6 +899,60 @@ def cmd_screen_stream_start(agent, args):
 
 def cmd_screen_stream_stop(agent, args):
     agent.screen_stream.stop()
+    return {"streaming": False}
+
+
+def cmd_audio_record(agent, args):
+    seconds = max(1, min(30, int(float(args.get("seconds") or 5))))
+    mode = str(args.get("mode") or "system").lower()
+    if mode not in ("system", "mic"):
+        raise ValueError("mode 必须是 system 或 mic")
+    lib = ensure_audio_lib()
+    import ctypes
+    tmp = os.path.join(tempfile.gettempdir(), "hg_audio_rec_%d.raw" % int(time.time() * 1000))
+    err = ctypes.create_string_buffer(512)
+    try:
+        rc = lib.hg_audio_capture(mode.encode("utf-8"), tmp.encode("utf-8"), ctypes.c_double(float(seconds)), err, 512)
+        if rc != 0:
+            raise RuntimeError(err.value.decode("utf-8", "replace") or "音频采集失败")
+        with open(tmp, "rb") as f:
+            pcm = f.read()
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    pcm = pcm[: (len(pcm) // 2) * 2]
+    if not pcm:
+        raise RuntimeError("没有录到音频数据")
+    n = len(pcm) // 2
+    peak = 0
+    try:
+        vals = struct.unpack("<%dh" % min(n, 80000), pcm[:min(n, 80000) * 2])
+        if vals:
+            peak = max(abs(min(vals)), abs(max(vals)))
+    except Exception:
+        pass
+    wav = pcm16_to_wav(pcm)
+    return {"data": base64.b64encode(wav).decode("ascii"), "seconds": round(n / 16000.0, 2), "rate": 16000,
+            "mode": mode, "source": ("系统声音" if mode == "system" else "麦克风") + "（macOS）",
+            "peak": peak, "bytes": len(wav)}
+
+
+def cmd_audio_stream_start(agent, args):
+    mode = str(args.get("mode") or "system").lower()
+    chunk_ms = int(args.get("chunk_ms") or 500)
+    agent.audio_stream.start(mode=mode, chunk_ms=chunk_ms)
+    time.sleep(0.25)
+    if agent.audio_stream.cap_rc not in (0, None):
+        err = agent.audio_stream.cap_err or ("声音采集启动失败 (rc=%s)" % agent.audio_stream.cap_rc)
+        agent.audio_stream.stop()
+        raise RuntimeError(err)
+    return {"streaming": True}
+
+
+def cmd_audio_stream_stop(agent, args):
+    agent.audio_stream.stop()
     return {"streaming": False}
 
 
@@ -931,8 +1520,8 @@ HANDLERS = {
     "mouse_move": cmd_mouse_move, "mouse_click": cmd_mouse_click,
     "mouse_down": cmd_mouse_down, "mouse_up": cmd_mouse_up, "mouse_scroll": cmd_mouse_scroll,
     "type_text": cmd_type_text, "key_press": cmd_key_press,
-    "audio_record": _unsupported("声音采集"), "audio_stream_start": _unsupported("实时声音"),
-    "audio_stream_stop": _unsupported("实时声音"), "webcam_photo": _unsupported("摄像头"),
+    "audio_record": cmd_audio_record, "audio_stream_start": cmd_audio_stream_start,
+    "audio_stream_stop": cmd_audio_stream_stop, "webcam_photo": _unsupported("摄像头（可等真机测试后再加）"),
     "persist": cmd_persist, "persist_status": cmd_persist_status,
     "uninstall": cmd_uninstall, "exit": cmd_exit,
 }
@@ -988,6 +1577,7 @@ class Agent:
         self.alive = False
         self.last_hb_ok = 0.0
         self.screen_stream = ScreenStream(self)
+        self.audio_stream = MacAudioStream(self)
 
     def send(self, obj):
         data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1079,6 +1669,10 @@ class Agent:
         finally:
             self.alive = False
             self.screen_stream.stop()
+            try:
+                self.audio_stream.stop()
+            except Exception:
+                pass
             self.sock = None
             try:
                 ss.close()
