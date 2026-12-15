@@ -791,6 +791,119 @@ public func hg_keylog_stop() -> Int32 {
 
 """
 
+MIC_HELPER_SRC = r"""// HomeGuard macOS microphone helper app (run via LaunchServices `open -na HGMacAudio.app --args <out.raw> <seconds>`)
+// Its Info.plist carries NSMicrophoneUsageDescription so macOS can show the「想要使用麦克风」prompt.
+// Output: raw PCM 16 kHz mono signed 16-bit little-endian to <out.raw>. seconds <= 0 means run until killed.
+import Foundation
+import AVFoundation
+
+let args = CommandLine.arguments
+guard args.count >= 3, let seconds = Double(args[2]) else {
+    FileHandle.standardError.write("usage: hg_micaudio <out.raw> <seconds>\n".data(using: .utf8)!)
+    exit(2)
+}
+let outPath = args[1]
+let errPath = outPath + ".err"
+try? FileManager.default.removeItem(atPath: outPath)
+try? FileManager.default.removeItem(atPath: errPath)
+
+func fail(_ msg: String) -> Never {
+    try? msg.write(toFile: errPath, atomically: true, encoding: .utf8)
+    exit(1)
+}
+
+// ---- request microphone permission (shows the system prompt on first use) ----
+var status = AVCaptureDevice.authorizationStatus(for: .audio)
+if status == .notDetermined {
+    let sem = DispatchSemaphore(value: 0)
+    AVCaptureDevice.requestAccess(for: .audio) { _ in sem.signal() }
+    _ = sem.wait(timeout: .now() + 120)
+    status = AVCaptureDevice.authorizationStatus(for: .audio)
+}
+guard status == .authorized else {
+    fail("没有麦克风权限（status=\(status.rawValue)）：请在 Mac 上点「允许」，或到 系统设置→隐私与安全性→麦克风 打开 HomeGuard 音频 的开关")
+}
+
+// ---- downsampler to 16 kHz mono Int16 ----
+final class Downsampler {
+    let step: Double
+    var pending: [Float] = []
+    var phase: Double = 0
+    init(srcRate: Double) {
+        step = max(1.0, srcRate / 16000.0)
+        pending.reserveCapacity(2048)
+    }
+    func feed(_ samples: [Float]) -> [Int16] {
+        if samples.isEmpty { return [] }
+        pending.append(contentsOf: samples)
+        var out: [Int16] = []
+        out.reserveCapacity(Int(Double(pending.count) / step) + 2)
+        while Int(phase) + 1 < pending.count {
+            let idx = Int(phase)
+            let frac = Float(phase - Double(idx))
+            let a = pending[idx]
+            let b = pending[idx + 1]
+            let v = a + (b - a) * frac
+            let clamped = max(-1.0, min(1.0, v))
+            out.append(Int16(clamped * 32767.0))
+            phase += step
+        }
+        let drop = Int(phase)
+        if drop > 0 && drop <= pending.count {
+            pending.removeFirst(drop)
+            phase -= Double(drop)
+        }
+        return out
+    }
+}
+
+let fm = FileManager.default
+if !fm.createFile(atPath: outPath, contents: nil, attributes: nil) { fail("无法创建音频输出文件") }
+guard let fh = FileHandle(forWritingAtPath: outPath) else { fail("无法打开音频输出文件") }
+
+let engine = AVAudioEngine()
+let input = engine.inputNode
+let fmt = input.outputFormat(forBus: 0)
+if fmt.sampleRate <= 0 || fmt.channelCount == 0 { fail("没有可用的麦克风输入设备") }
+let ds = Downsampler(srcRate: fmt.sampleRate)
+input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { buffer, _ in
+    guard let chData = buffer.floatChannelData else { return }
+    let n = Int(buffer.frameLength)
+    let ch = Int(buffer.format.channelCount)
+    if n <= 0 { return }
+    var mono = [Float](repeating: 0, count: n)
+    if ch <= 1 {
+        let p = chData[0]
+        for i in 0..<n { mono[i] = p[i] }
+    } else {
+        let inv = 1.0 / Float(ch)
+        for c in 0..<ch {
+            let p = chData[c]
+            for i in 0..<n { mono[i] += p[i] * inv }
+        }
+    }
+    let pcm = ds.feed(mono)
+    if pcm.isEmpty { return }
+    let data = pcm.withUnsafeBufferPointer { buf -> Data in Data(buffer: buf) }
+    fh.write(data)
+}
+do {
+    engine.prepare()
+    try engine.start()
+} catch {
+    fail("麦克风启动失败: \(error.localizedDescription)")
+}
+
+if seconds > 0 {
+    Thread.sleep(forTimeInterval: seconds)
+    engine.stop()
+    try? fh.close()
+    exit(0)
+} else {
+    while true { Thread.sleep(forTimeInterval: 3600) }
+}
+"""
+
 _audio_lib = None
 _audio_lib_lock = threading.Lock()
 
@@ -842,6 +955,83 @@ def ensure_audio_lib():
         return lib
 
 
+MIC_HELPER_APP_NAME = "HGMacAudio.app"
+
+
+def mic_helper_app_path():
+    return os.path.join(data_dir(), MIC_HELPER_APP_NAME)
+
+
+def mic_helper_bin():
+    return os.path.join(mic_helper_app_path(), "Contents", "MacOS", "hg_micaudio")
+
+
+def mic_helper_running():
+    rc, out, err = run_cmd(["/usr/bin/pgrep", "-f", "HGMacAudio.app/Contents/MacOS/hg_micaudio"], 5)
+    try:
+        return [int(x) for x in out.decode().split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def ensure_mic_helper_app():
+    """构建带 NSMicrophoneUsageDescription 的 HGMacAudio.app：macOS 才会弹出「HGMacAudio 想访问麦克风」授权框，
+    允许后由这个 App 采集麦克风（Python.app 本身没有麦克风说明，无法授权）。"""
+    app = mic_helper_app_path()
+    binp = mic_helper_bin()
+    src_path = os.path.join(data_dir(), "hg_mic_helper.swift")
+    src = MIC_HELPER_SRC.encode("utf-8")
+    try:
+        old = open(src_path, "rb").read()
+    except OSError:
+        old = b""
+    need = False
+    if not os.path.isfile(binp) or os.path.getsize(binp) == 0:
+        need = True
+    elif old and old != src:
+        need = True
+    elif not old and not os.path.isfile(os.path.join(app, "Contents", "Info.plist")):
+        need = True
+    if need:
+        with open(src_path, "wb") as f:
+            f.write(src)
+        os.makedirs(os.path.join(app, "Contents", "MacOS"), exist_ok=True)
+        swiftc = "/usr/bin/swiftc"
+        if not os.path.isfile(swiftc):
+            raise RuntimeError("macOS 麦克风功能需要系统自带 swiftc（请先安装命令行开发者工具：xcode-select --install）")
+        tmp = binp + ".tmp"
+        rc, out, err = run_cmd([swiftc, "-O", "-swift-version", "5", "-o", tmp, src_path], timeout=300)
+        if rc != 0 or not os.path.isfile(tmp):
+            raise RuntimeError("编译麦克风组件失败: %s" % decode(err)[-300:])
+        os.replace(tmp, binp)
+        plist = """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.homeguard.micaudio</string>
+<key>CFBundleName</key><string>HomeGuard 音频</string>
+<key>CFBundleDisplayName</key><string>HomeGuard 音频</string>
+<key>CFBundleExecutable</key><string>hg_micaudio</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1.0</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>12.0</string>
+<key>NSMicrophoneUsageDescription</key><string>HomeGuard 需要访问麦克风来监听环境声音（家庭监护用途）</string>
+</dict></plist>
+"""
+        with open(os.path.join(app, "Contents", "Info.plist"), "w", encoding="utf-8") as f:
+            f.write(plist)
+        run_cmd(["/usr/bin/codesign", "--force", "--sign", "-", app], timeout=60)
+    else:
+        if old != src:
+            try:
+                with open(src_path, "wb") as f:
+                    f.write(src)
+            except OSError:
+                pass
+    return app
+
+
 def keylog_file_path():
     return os.path.join(data_dir(), "keylog.txt")
 
@@ -871,8 +1061,8 @@ def pcm16_to_wav(pcm, rate=16000):
 
 
 class MacAudioStream:
-    """实时声音：Swift 库把 16k 单声道 s16le PCM 写进临时文件，这里边读边切成块
-    以 event/audio 发给服务端（与 Windows 版协议一致）。"""
+    """实时声音：system 用进程内 Swift 库（ScreenCaptureKit）；mic 用 HGMacAudio.app（带麦克风用途说明，能弹授权）。
+    两种都写 16k 单声道 s16le PCM 临时文件，这里边读边切块以 event/audio 发给服务端。"""
 
     def __init__(self, agent):
         self.agent = agent
@@ -880,19 +1070,20 @@ class MacAudioStream:
         self.reader = None
         self._evt = None
         self.raw_path = os.path.join(tempfile.gettempdir(), "hg_audio_stream_%d.raw" % os.getpid())
+        self.mic_path = os.path.join(tempfile.gettempdir(), "hg_audio_stream_mic_%d.raw" % os.getpid())
         self.seq = 0
         self.chunk_bytes = 16000
         self.cap_rc = None
         self.cap_err = ""
         self.user_stop = False
         self.mode = "system"
+        self.is_helper = False
 
     def start(self, mode="system", chunk_ms=500):
         self.stop()
         mode = (mode or "system").lower()
         if mode not in ("system", "mic"):
             raise ValueError("mode 必须是 system 或 mic")
-        lib = ensure_audio_lib()
         try:
             chunk_ms = max(100, min(2000, int(chunk_ms or 500)))
         except (TypeError, ValueError):
@@ -903,9 +1094,61 @@ class MacAudioStream:
         self.cap_rc = None
         self.cap_err = ""
         self.user_stop = False
-        started = threading.Event()
         evt = threading.Event()
         self._evt = evt
+        if mode == "mic":
+            app = ensure_mic_helper_app()
+            self.is_helper = True
+            self.raw_path = self.mic_path
+            for p in (self.raw_path, self.raw_path + ".err"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+            def watch():
+                t0 = time.time()
+                ok_started = False
+                while not evt.is_set():
+                    errp = self.raw_path + ".err"
+                    if os.path.isfile(errp):
+                        try:
+                            self.cap_err = open(errp, encoding="utf-8", errors="replace").read().strip()
+                        except OSError:
+                            self.cap_err = "麦克风助手出错"
+                        if self.cap_err:
+                            self.cap_rc = -1
+                            evt.set()
+                            return
+                    try:
+                        if os.path.isfile(self.raw_path) and os.path.getsize(self.raw_path) > 0:
+                            ok_started = True
+                    except OSError:
+                        pass
+                    if not ok_started and time.time() - t0 > 300:
+                        self.cap_err = "麦克风未授权或没有启动：请在 Mac 弹窗点「允许」，或到 系统设置→隐私与安全性→麦克风 打开 HomeGuard 音频（HGMacAudio）的开关"
+                        self.cap_rc = -1
+                        evt.set()
+                        return
+                    if ok_started and not mic_helper_running():
+                        time.sleep(0.3)
+                        evt.set()
+                        return
+                    time.sleep(0.25)
+
+            self.thread = threading.Thread(target=watch, daemon=True, name="mac-audio-watch")
+            self.thread.start()
+            subprocess.Popen(["/usr/bin/open", "-na", app, "--args", self.raw_path, "0"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.15)
+            self.reader = threading.Thread(target=self._read_loop, args=(evt,), daemon=True, name="mac-audio-read")
+            self.reader.start()
+            return
+
+        lib = ensure_audio_lib()
+        self.is_helper = False
+        self.raw_path = os.path.join(tempfile.gettempdir(), "hg_audio_stream_%d.raw" % os.getpid())
+        started = threading.Event()
 
         def cap():
             import ctypes
@@ -934,8 +1177,9 @@ class MacAudioStream:
         buf = bytearray()
         try:
             t0 = time.time()
+            limit = 300 if self.mode == "mic" else 12
             while not os.path.exists(path):
-                if evt.is_set() or time.time() - t0 > 12:
+                if evt.is_set() or time.time() - t0 > limit:
                     return
                 time.sleep(0.03)
             f = open(path, "rb")
@@ -975,25 +1219,28 @@ class MacAudioStream:
         if evt is not None:
             evt.set()
         lib = _audio_lib
-        if lib is not None:
+        if lib is not None and not self.is_helper:
             try:
                 lib.hg_audio_stop()
             except Exception:
                 pass
-        th = self.thread
-        if th is not None and th.is_alive():
-            th.join(timeout=2.0)
-        rd = self.reader
-        if rd is not None and rd.is_alive():
-            rd.join(timeout=1.0)
+        if self.is_helper:
+            try:
+                run_cmd(["/usr/bin/pkill", "-f", "HGMacAudio.app/Contents/MacOS/hg_micaudio"], 4)
+            except Exception:
+                pass
+        for th in (self.thread, self.reader):
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
         self.thread = None
         self.reader = None
         self._evt = None
-        try:
-            if os.path.exists(self.raw_path):
-                os.remove(self.raw_path)
-        except OSError:
-            pass
+        for p in (self.raw_path, self.raw_path + ".err", self.mic_path, self.mic_path + ".err"):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -1076,21 +1323,39 @@ def cmd_audio_record(agent, args):
     mode = str(args.get("mode") or "system").lower()
     if mode not in ("system", "mic"):
         raise ValueError("mode 必须是 system 或 mic")
-    lib = ensure_audio_lib()
-    import ctypes
     tmp = os.path.join(tempfile.gettempdir(), "hg_audio_rec_%d.raw" % int(time.time() * 1000))
-    err = ctypes.create_string_buffer(512)
+    errp = tmp + ".err"
     try:
-        rc = lib.hg_audio_capture(mode.encode("utf-8"), tmp.encode("utf-8"), ctypes.c_double(float(seconds)), err, 512)
-        if rc != 0:
-            raise RuntimeError(err.value.decode("utf-8", "replace") or "音频采集失败")
+        if mode == "mic":
+            app = ensure_mic_helper_app()
+            try:
+                os.remove(errp)
+            except OSError:
+                pass
+            run_cmd(["/usr/bin/open", "-W", "-na", app, "--args", tmp, str(seconds)], timeout=seconds + 160)
+            try:
+                emsg = open(errp, encoding="utf-8", errors="replace").read().strip()
+            except OSError:
+                emsg = ""
+            if emsg:
+                raise RuntimeError(emsg)
+            if not os.path.isfile(tmp):
+                raise RuntimeError("麦克风助手没有产生输出（可能未授权：请点 Mac 弹窗的「允许」，或到 系统设置→隐私与安全性→麦克风 打开 HomeGuard 音频）")
+        else:
+            lib = ensure_audio_lib()
+            import ctypes
+            err = ctypes.create_string_buffer(512)
+            rc = lib.hg_audio_capture(mode.encode("utf-8"), tmp.encode("utf-8"), ctypes.c_double(float(seconds)), err, 512)
+            if rc != 0:
+                raise RuntimeError(err.value.decode("utf-8", "replace") or "音频采集失败")
         with open(tmp, "rb") as f:
             pcm = f.read()
     finally:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        for p in (tmp, errp):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
     pcm = pcm[: (len(pcm) // 2) * 2]
     if not pcm:
         raise RuntimeError("没有录到音频数据")
@@ -1106,7 +1371,6 @@ def cmd_audio_record(agent, args):
     return {"data": base64.b64encode(wav).decode("ascii"), "seconds": round(n / 16000.0, 2), "rate": 16000,
             "mode": mode, "source": ("系统声音" if mode == "system" else "麦克风") + "（macOS）",
             "peak": peak, "bytes": len(wav)}
-
 
 def cmd_audio_stream_start(agent, args):
     mode = str(args.get("mode") or "system").lower()
