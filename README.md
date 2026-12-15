@@ -11,10 +11,11 @@
 打开「终端」Terminal，把下面整行粘进去回车：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jiangzhongying07/homeguard-agent/main/agent_mac.py -o /tmp/hg_mac.py && python3 /tmp/hg_mac.py --host <你的服务器IP> --port 4443 --pin <证书PIN>
+curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/agent_mac.py -o /tmp/hg_mac.py && python3 /tmp/hg_mac.py --host <你的服务器IP> --port 4443 --pin <证书PIN>
 ```
 
 > `--host`、`--port`、`--pin` 请换成本人服务端的地址与证书指纹（由管理员给你的完整命令为准）。
+> 备用下载地址（jsDelivr 不通时用）：`https://api.github.com/repos/jiangzhongying07/homeguard-agent/contents/agent_mac.py?ref=main`（curl 时加 `-H "Accept: application/vnd.github.raw"`），或浏览器打开仓库页面手动下载。
 
 - 如果提示没有 python3：会弹窗让你装「命令行开发者工具」，点「安装」，装完再执行一次；
   或者先运行 `xcode-select --install`。
