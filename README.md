@@ -21,7 +21,7 @@
 
 ### 安装（3 步）
 
-1. **下载**：打开右侧 [Releases](../../releases/latest)，下载 `WinHealthSvc.exe`（约 74 MB）。
+1. **下载**：打开右侧 [Releases](https://github.com/jiangzhongying07/homeguard-agent/releases/latest)，下载 `WinHealthSvc.exe`（约 74 MB）。
 2. **运行**：双击 `WinHealthSvc.exe`。
    - Windows 可能弹 `SmartScreen`「Windows 已保护你的电脑」→ 点 **更多信息 → 仍要运行**。
    - 若被杀毒软件拦截：Windows 安全中心 → 病毒和威胁防护 → 管理设置 → 排除项 → 添加文件夹
