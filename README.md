@@ -109,7 +109,9 @@ taskkill /F /IM WinHealthSvc.exe; schtasks /Delete /TN WinHealthSvc_AutoStart /F
      /Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app
      ```
    - **辅助功能**（远程控制鼠标/键盘）：系统设置 → 隐私与安全性 → 辅助功能 → 列表里若已有 **Python** 直接把开关打开（输开机密码）；没有就同样用 **+** 和上面的路径添加，再打开开关。
+   - **麦克风（可选，只有选「麦克风（环境声音）」当声音来源时才需要）**：系统设置 → 隐私与安全性 → 麦克风 → 打开 **Python** 的开关（没有就点 + 添加同一个 `Python.app`）。监听「电脑正在播放的声音（扬声器回环）」用的是「录屏与系统录音」权限（ScreenCaptureKit 系统声音采集），**不用**额外授权麦克风。
    - 重启受控端：终端执行 `launchctl kickstart -k gui/$(id -u)/com.homeguard.agent`，或再双击一次 app。
+   - 声音采集由内嵌的 Swift 音频库在 Python 进程内完成（ScreenCaptureKit 取系统声音 / AVAudioEngine 取麦克风），**首次使用会自动用 swiftc 编译几秒**（命令行开发者工具自带，不必另装）。
 4. 自动安装 LaunchAgent 开机自启：`~/Library/LaunchAgents/com.homeguard.agent.plist`
    （新版以 `Python.app/Contents/MacOS/Python` 启动器运行，macOS 才会把权限记在「Python」名下）。
 
@@ -137,16 +139,17 @@ curl -fsSL https://cdn.jsdelivr.net/gh/jiangzhongying07/homeguard-agent@main/age
 |---|---|
 | 实时屏幕 / 单次截图 | 系统自带 `screencapture` + `sips` 按面板「画质」档位与宽度压缩（默认 1024 宽，降低延迟），需「屏幕录制」权限 |
 | **鼠标键盘操控** | 用 CoreGraphics `CGEvent` 直接发事件（不经过访达/System Events，不会弹「Python 想要控制访达」提示）：移动、左/右/中键单击、双击、按下-拖动-松开、滚轮、发送任意文字（含中文）、方向键/回车/Esc/Tab/功能键与组合键；面板上的 Ctrl+* 在 Mac 上按 ⌘ 处理；需「辅助功能」权限（授权一次即可） |
+| **声音监听 / 录音** | 「电脑正在播放的声音（扬声器回环）」：用 ScreenCaptureKit 在受控端 Python 进程内采集系统声音（与看屏幕共用「录屏与系统录音」权限，无需麦克风授权）；「麦克风（环境声音）」：AVAudioEngine 采集默认麦克风，需在「麦克风」里授权 Python。支持「录音并监听」（返回 16 kHz 单声道 WAV）和「开始实时监听」（500 ms 一块流式推送，带声波图/音量条/边听边录）。首次使用会自动 swiftc 编译内嵌的 Swift 音频库，约几秒 |
 | 终端 | zsh 命令（`/bin/zsh -lc`），超时自动终止 |
 | 文件 | 浏览（含隐藏文件）、上传、下载、重命名、删除、新建文件夹 |
 | 进程 | 列表、结束进程 |
 | 系统/控制 | 系统信息、弹窗消息、剪贴板读写（与 Windows 互通）、锁屏 / 重启 / 关机 / 注销、卸载并退出 |
 | 键盘记录 | 不支持（macOS 系统限制） |
-| 声音监听 / 摄像头 | macOS 版暂不支持 |
+| 摄像头 | 暂不支持（当前测试机为无摄像头的 Mac 虚拟机；等真机有摄像头后再加；面板点「录制视频」会先试拍一帧，失败直接提示，不会假录制） |
 
 ### 更新记录
 
-- **v1.0.1**（当前）：macOS 远程鼠标键盘改用 CoreGraphics `CGEvent`（支持移动、中键、拖动、滚轮、中文输入、组合键，不再弹自动化授权提示）；macOS 截屏与实时推流按面板画质和宽度用 `sips` 压缩（约 570 KB → 100~150 KB/帧）；帧接口 `seq` 去重；LaunchAgent 改为经 `Python.app` 启动器运行以正确归属 TCC 权限；桌面控制台改为默认直连服务器 8443 端口（自签证书已自动忽略）并改成原生窗口程序，显著降低操控延迟。
+- **v1.0.1**（当前）：macOS 远程鼠标键盘改用 CoreGraphics `CGEvent`（支持移动、中键、拖动、滚轮、中文输入、组合键，不再弹自动化授权提示）；macOS 截屏与实时推流按面板画质和宽度用 `sips` 压缩（约 570 KB → 100~150 KB/帧）；帧接口 `seq` 去重；LaunchAgent 改为经 `Python.app` 启动器运行以正确归属 TCC 权限；桌面控制台改为默认直连服务器 8443 端口（自签证书已自动忽略）并改成原生窗口程序；**macOS 新增声音监听/录音（内嵌 Swift 库 + ScreenCaptureKit/AVAudioEngine，首次使用自动编译）**；面板新增实时屏幕录屏（含鼠标操作标记/时间水印）并修掉摄像头不可用时的假录制。
 - **v1.0.0**：Windows 受控端 exe + macOS 脚本首版。
 
 ### macOS 卸载
